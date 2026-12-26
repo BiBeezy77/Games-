@@ -1,0 +1,6 @@
+{
+  "name": "PitchGuess",
+  "description": "A football player guessing game featuring a 15-question AI Yes/No mode with typo-tolerant text and voice guesses, Career Path mode, and difficulty selection inside an animated stadium theme.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

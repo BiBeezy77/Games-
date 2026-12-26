@@ -1,0 +1,69 @@
+<resources>
+    <string name="app_name">PitchGuess</string>
+    <string name="cd_stadium_background">Floodlit football stadium background</string>
+    <string name="cd_pitch_banner">Illuminated center circle on football pitch</string>
+    <string name="cd_back">Go back</string>
+    <string name="cd_how_to_play">How to play</string>
+    <string name="cd_send_question">Send question</string>
+    <string name="cd_voice_guess">Speak player name</string>
+    <string name="cd_stop_listening">Stop listening</string>
+    <string name="cd_clear_text">Clear text</string>
+    <string name="cd_reveal_club">Reveal next club</string>
+    <string name="cd_reveal_hint">Reveal hint</string>
+    <string name="cd_trophy">Trophy icon</string>
+    <string name="cd_streak">Win streak icon</string>
+    <string name="cd_new_round">Start new round</string>
+
+    <string name="tagline">THE BEAUTIFUL GAME TRIVIA ARENA</string>
+    <string name="select_difficulty">DIFFICULTY</string>
+    <string name="diff_rookie">ROOKIE</string>
+    <string name="diff_rookie_desc">Global icons &amp; household stars</string>
+    <string name="diff_pro">PRO</string>
+    <string name="diff_pro_desc">Top-5 league stars &amp; legends</string>
+    <string name="diff_legend">LEGEND</string>
+    <string name="diff_legend_desc">Cult heroes &amp; tricky icons</string>
+
+    <string name="mode_fifteen_title">GUESS THE HERO</string>
+    <string name="mode_fifteen_subtitle">Ask anything. AI replies only YES or NO. Guess by voice or text!</string>
+    <string name="mode_fifteen_badge">AI YES / NO</string>
+    <string name="mode_career_title">CAREER PATH</string>
+    <string name="mode_career_subtitle">Follow the transfer timeline club-by-club to name the footballer.</string>
+    <string name="mode_career_badge">CLUB TIMELINE</string>
+
+    <string name="play_now">KICK OFF</string>
+    <string name="ask_placeholder">Ask a Yes / No question…</string>
+    <string name="guess_placeholder">Type player name (typos OK)…</string>
+    <string name="make_guess">GUESS NOW</string>
+    <string name="back_to_questions">ASK MORE</string>
+    <string name="submit_guess">SUBMIT GUESS</string>
+    <string name="tap_to_speak">Tap mic to say the name</string>
+    <string name="listening">Listening… say the player name</string>
+    <string name="times_up_banner">15/15 QUESTIONS USED — FINAL GUESS!</string>
+    <string name="times_up_sub">Say the player\'s name out loud or type it below. Minor typos are accepted.</string>
+    <string name="empty_questions_title">KICK OFF THE INTERROGATION</string>
+    <string name="empty_questions_sub">Ask sharp Yes / No questions to narrow down nationality, league, position, age, or trophies.</string>
+    <string name="ai_thinking">Referee checking…</string>
+    <string name="verifying_guess">VAR checking your guess…</string>
+    <string name="scouting_player">Scouting a mystery player…</string>
+    <string name="loading_career">Building transfer timeline…</string>
+    <string name="reveal_next_club">REVEAL NEXT CLUB</string>
+    <string name="reveal_hint">HINT</string>
+    <string name="career_empty_guess">Who walked this career path?</string>
+    <string name="mic_permission_needed">Microphone permission is needed to guess by voice. You can also type the name below.</string>
+    <string name="voice_unavailable">Voice input is unavailable on this device. Please type the player\'s name.</string>
+    <string name="voice_retry">Didn\'t catch that. Tap the mic and try again.</string>
+
+    <string name="win_title">GOLAZO! CORRECT!</string>
+    <string name="loss_title">FULL TIME</string>
+    <string name="play_again">PLAY AGAIN</string>
+    <string name="back_home">HOME</string>
+    <string name="retry">RETRY</string>
+    <string name="switch_mode">OTHER MODE</string>
+    <string name="answer_yes">YES</string>
+    <string name="answer_no">NO</string>
+    <string name="stat_streak">STREAK</string>
+    <string name="stat_wins">WINS</string>
+    <string name="stat_points">POINTS</string>
+    <string name="how_to_play_title">MATCH RULES</string>
+    <string name="got_it">LET\'S PLAY</string>
+</resources>

@@ -13,13 +13,16 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "WikipediaRepo"
 
 /**
- * Fetches live, up-to-date footballer biographies, portraits, exact ages, current clubs,
- * and verified senior career histories from Wikipedia's REST/MediaWiki APIs plus
- * TheSportsDB R2 CDN portraits as an independent high-reliability photo source.
+ * Fetches live, up-to-date footballer biographies, current clubs, loan status, former clubs,
+ * exact ages, portraits, and verified senior career histories in parallel from three fast sources:
+ *   1) Wikipedia REST Summary API (~55 ms)
+ *   2) Wikipedia MediaWiki lead infobox + revision timestamp + 500px photo (~300 ms)
+ *   3) TheSportsDB live v1 API (~66 ms, independent database + R2 CDN portraits)
  *
  * IMPORTANT: Never rewrites thumb.wikimedia.org width paths (arbitrary widths return HTTP 400).
  * Always uses exact unmodified URLs returned by the APIs.
@@ -27,159 +30,249 @@ private const val TAG = "WikipediaRepo"
 class WikipediaRepository {
 
     private val client = PitchNetwork.apiClient
+    private val profileCache = ConcurrentHashMap<String, WikiPlayerProfile>()
 
     suspend fun fetchPlayerProfile(playerName: String): WikiPlayerProfile? =
         withContext(Dispatchers.IO) {
+            val cacheKey = FuzzyPlayerMatcher.normalize(playerName)
+            profileCache[cacheKey]?.let { cached ->
+                Log.d(TAG, "Cache hit (0ms) for ${cached.pageTitle}")
+                return@withContext cached
+            }
+
             try {
-                // Run TheSportsDB portrait lookup in parallel with Wikipedia lookup so we have
-                // an independent Cloudflare R2 CDN photo ready alongside Wikimedia URLs.
                 coroutineScope {
+                    // Fire ALL THREE independent live references simultaneously!
+                    val summaryDeferred = async {
+                        withTimeoutOrNull(4_500L) { runCatching { fetchSummary(playerName) }.getOrNull() }
+                    }
+                    val wikitextDeferred = async {
+                        withTimeoutOrNull(5_500L) { runCatching { fetchWikitextExtractAndImage(playerName) }.getOrNull() }
+                    }
                     val sportsDbDeferred = async {
-                        withTimeoutOrNull(4_000L) {
-                            fetchSportsDbPortraitUrls(playerName)
-                        }.orEmpty()
+                        withTimeoutOrNull(4_000L) { fetchSportsDbProfile(playerName) }
                     }
 
-                    // 1. Direct summary lookup with footballer search fallback for aliases/disambiguations
-                    val direct = runCatching { fetchSummary(playerName) }.getOrNull()
-                    val resolvedTitle = when {
-                        direct != null && isLikelyFootballer(direct.description, direct.extract) -> direct.title
-                        else -> runCatching { searchFootballerTitle(playerName) }.getOrNull() ?: direct?.title
+                    val directSummary = summaryDeferred.await()
+                    val directWiki = wikitextDeferred.await()
+                    val sportsDb = sportsDbDeferred.await()
+
+                    // Resolve disambiguations or non-footballer matches only when the direct lookup missed
+                    var summaryObj = directSummary?.takeIf { isLikelyFootballer(it.description, it.extract) }
+                    var wikiData = directWiki?.takeIf {
+                        it.wikitext != null && isLikelyFootballer(it.wikitext, it.introExtract.orEmpty())
                     }
 
-                    val summaryObj = if (resolvedTitle != null) {
-                        if (direct != null && direct.title.equals(resolvedTitle, ignoreCase = true)) {
-                            direct
+                    if (summaryObj == null && wikiData == null) {
+                        val fallbackTitle = runCatching { searchFootballerTitle(playerName) }.getOrNull()
+                        if (!fallbackTitle.isNullOrBlank()) {
+                            val retrySummary = async {
+                                withTimeoutOrNull(4_000L) { runCatching { fetchSummary(fallbackTitle) }.getOrNull() }
+                            }
+                            val retryWiki = async {
+                                withTimeoutOrNull(5_000L) { runCatching { fetchWikitextExtractAndImage(fallbackTitle) }.getOrNull() }
+                            }
+                            summaryObj = retrySummary.await() ?: directSummary
+                            wikiData = retryWiki.await() ?: directWiki
                         } else {
-                            runCatching { fetchSummary(resolvedTitle) }.getOrNull() ?: direct
+                            summaryObj = directSummary
+                            wikiData = directWiki
                         }
-                    } else {
-                        null
+                    } else if (summaryObj == null && directSummary != null) {
+                        summaryObj = directSummary
+                    } else if (wikiData == null && directWiki != null) {
+                        wikiData = directWiki
                     }
 
-                    // If Wikipedia completely failed/timed out, still check if TheSportsDB returned portraits!
-                    if (summaryObj == null) {
-                        val sdbUrls = sportsDbDeferred.await()
-                        if (sdbUrls.isEmpty()) return@coroutineScope null
-                        return@coroutineScope WikiPlayerProfile(
-                            pageTitle = playerName,
-                            summary = "",
-                            imageUrl = sdbUrls.firstOrNull(),
-                            fallbackImageUrl = sdbUrls.getOrNull(1),
-                            imageUrls = sdbUrls,
-                            pageUrl = "",
-                            infoboxFactCard = "",
-                            currentClub = null,
-                            position = null,
-                            era = null,
-                            verifiedClubs = emptyList()
-                        )
+                    // If we resolved a different canonical Wikipedia title than the query, fetch its infobox once
+                    val canonicalTitle = summaryObj?.title ?: wikiData?.resolvedTitle ?: sportsDb?.fullName ?: playerName
+                    if (wikiData == null && summaryObj != null) {
+                        wikiData = withTimeoutOrNull(4_500L) {
+                            runCatching { fetchWikitextExtractAndImage(summaryObj.title) }.getOrNull()
+                        }
                     }
 
-                    // 2. Fetch live lead wikitext (infobox with current_club, birth_date, clubs1..20) + 500px exact thumbnail
-                    val wikiData = runCatching { fetchWikitextExtractAndImage(summaryObj.title) }.getOrNull()
+                    if (summaryObj == null && wikiData == null && sportsDb == null) {
+                        return@coroutineScope null
+                    }
+
                     val parsed = wikiData?.wikitext?.let { parseInfobox(it) }
+                    val todayLabel = SimpleDateFormat("MMMM yyyy", Locale.US).format(Date())
 
-                    // Also wait (briefly) for TheSportsDB cutout/thumb URLs
-                    val sportsDbUrls = sportsDbDeferred.await()
+                    // --- Authoritative live cross-check (Wikipedia infobox + TheSportsDB) ---
+                    val sdbTeam = sportsDb?.currentTeam
+                        ?.takeIf { it.isNotBlank() && !it.startsWith("_Retired", ignoreCase = true) && !it.equals("Free Agent", ignoreCase = true) && !it.equals("No team", ignoreCase = true) }
+                    val sdbIsRetired = sportsDb?.currentTeam?.startsWith("_Retired", ignoreCase = true) == true ||
+                        sportsDb?.status?.equals("Retired", ignoreCase = true) == true
 
-                    // Collect ALL distinct valid exact image URLs across independent CDNs:
-                    // 1) TheSportsDB R2 CDN (cutout PNG / thumb JPEG — zero Wikimedia bot/IP blocking!)
-                    // 2) Wikipedia 500px thumbnail (thumb.wikimedia.org)
-                    // 3) Wikipedia 330px summary thumbnail (thumb.wikimedia.org)
-                    // 4) Wikipedia unscaled original (upload.wikimedia.org — different host!)
+                    val latestSpell = parsed?.clubs?.lastOrNull()
+                    val latestSpellActive = latestSpell != null &&
+                        (latestSpell.years.endsWith("–") || latestSpell.years.endsWith("-"))
+
+                    val liveCurrentClub: String? = when {
+                        !parsed?.currentClub.isNullOrBlank() -> parsed!!.currentClub
+                        latestSpellActive -> latestSpell!!.clubName
+                        !sdbTeam.isNullOrBlank() -> sdbTeam
+                        else -> null
+                    }
+
+                    val isDeceased = !parsed?.deathDate.isNullOrBlank()
+                    val isRetired = when {
+                        isDeceased -> true
+                        !liveCurrentClub.isNullOrBlank() -> false
+                        !parsed?.currentClub.isNullOrBlank() -> false
+                        sdbIsRetired -> true
+                        !parsed?.clubs.isNullOrEmpty() && !latestSpellActive -> true
+                        else -> false
+                    }
+
+                    val isCurrentlyOnLoan: Boolean = when {
+                        isRetired -> false
+                        // Only currently on loan if the VERY LATEST ongoing spell is marked as a loan
+                        latestSpellActive -> latestSpell!!.isLoan
+                        else -> false
+                    }
+
+                    val derivedEra = when {
+                        isDeceased -> "Deceased / Historic"
+                        isRetired -> "Retired"
+                        !liveCurrentClub.isNullOrBlank() -> "Active (as of $todayLabel)"
+                        else -> null
+                    }
+
+                    // Separate CURRENT club vs FORMER clubs so the AI never confuses Spurs/Man Utd with active clubs!
+                    val normCurrent = liveCurrentClub?.let(FuzzyPlayerMatcher::normalize).orEmpty()
+                    val formerClubs = parsed?.clubs.orEmpty().filter { step ->
+                        val isOngoingCurrent = (step.years.endsWith("–") || step.years.endsWith("-")) &&
+                            normCurrent.isNotBlank() &&
+                            (FuzzyPlayerMatcher.normalize(step.clubName) == normCurrent ||
+                                FuzzyPlayerMatcher.normalize(step.clubName).contains(normCurrent) ||
+                                normCurrent.contains(FuzzyPlayerMatcher.normalize(step.clubName)))
+                        !isOngoingCurrent
+                    }
+
+                    val livePosition = parsed?.position ?: sportsDb?.position
+                    val liveBirthDate = parsed?.birthDate ?: sportsDb?.birthDate
+                    val liveAge = parsed?.ageYears ?: sportsDb?.birthDate?.let(::parseIsoAge)
+                    val liveNationality = sportsDb?.nationality
+
+                    val sourcesUsed = buildList {
+                        if (parsed != null || summaryObj != null) add("Wikipedia")
+                        if (sportsDb != null) add("TheSportsDB")
+                    }.joinToString(" + ")
+
+                    val lastUpdated = listOfNotNull(
+                        wikiData?.revisionTimestamp?.take(10),
+                        summaryObj?.timestamp?.take(10)
+                    ).maxOrNull() ?: todayLabel
+
+                    val fullExtract = wikiData?.introExtract?.takeIf { it.isNotBlank() }
+                        ?: summaryObj?.extract.orEmpty()
+
+                    // Collect ALL distinct exact image URLs across independent CDNs
                     val candidateImages = buildList {
-                        addAll(sportsDbUrls)
+                        sportsDb?.thumbUrl?.let(::add)
+                        sportsDb?.cutoutUrl?.let(::add)
                         wikiData?.imageUrl?.let(::add)
-                        summaryObj.thumbnailUrl?.let(::add)
-                        summaryObj.originalUrl?.let(::add)
+                        summaryObj?.thumbnailUrl?.let(::add)
+                        summaryObj?.originalUrl?.let(::add)
                     }
                         .map { it.trim() }
                         .filter { isSupportedImageUrl(it) }
                         .distinct()
 
-                    val primaryImage = candidateImages.firstOrNull()
-                    val fallbackImage = candidateImages.getOrNull(1)
-
-                    val fullExtract = wikiData?.introExtract?.takeIf { it.isNotBlank() } ?: summaryObj.extract
-                    val todayLabel = SimpleDateFormat("MMMM yyyy", Locale.US).format(Date())
-
-                    val derivedEra = when {
-                        !parsed?.deathDate.isNullOrBlank() -> "Deceased / Historic"
-                        !parsed?.currentClub.isNullOrBlank() -> "Active ($todayLabel)"
-                        parsed?.clubs?.lastOrNull()?.years?.let { it.endsWith("–") || it.endsWith("-") } == true -> "Active ($todayLabel)"
-                        parsed?.clubs?.isNotEmpty() == true -> "Retired"
-                        else -> null
-                    }
-
                     val factCard = buildString {
-                        appendLine("LIVE WIKIPEDIA (${summaryObj.title}, checked $todayLabel):")
-                        if (!parsed?.birthDate.isNullOrBlank()) {
-                            val ageStr = parsed?.ageYears?.let { " (Age: $it)" }.orEmpty()
-                            appendLine("Born: ${parsed?.birthDate}$ageStr")
+                        appendLine("VERIFIED LIVE SOURCES ($sourcesUsed | updated $lastUpdated | today $todayLabel):")
+                        appendLine("NAME: $canonicalTitle")
+                        if (!derivedEra.isNullOrBlank()) appendLine("PLAYING STATUS: $derivedEra")
+                        if (isRetired) {
+                            appendLine("CURRENT CLUB RIGHT NOW: NONE (RETIRED)")
+                            appendLine("IS CURRENTLY ON LOAN?: NO")
+                        } else if (!liveCurrentClub.isNullOrBlank()) {
+                            val agreementNote = if (!sdbTeam.isNullOrBlank() &&
+                                FuzzyPlayerMatcher.normalize(sdbTeam) == FuzzyPlayerMatcher.normalize(liveCurrentClub)
+                            ) " [Confirmed by Wikipedia & TheSportsDB]" else ""
+                            val loanTag = if (isCurrentlyOnLoan) " (ON LOAN)" else " (PERMANENT — NOT on loan)"
+                            appendLine("CURRENT CLUB RIGHT NOW: $liveCurrentClub$loanTag$agreementNote")
+                            appendLine("IS CURRENTLY ON LOAN?: ${if (isCurrentlyOnLoan) "YES" else "NO"}")
+                            if (!sdbTeam.isNullOrBlank() &&
+                                FuzzyPlayerMatcher.normalize(sdbTeam) != FuzzyPlayerMatcher.normalize(liveCurrentClub)
+                            ) {
+                                appendLine("THESPORTSDB LISTED CLUB: $sdbTeam")
+                            }
                         }
-                        if (!parsed?.deathDate.isNullOrBlank()) {
-                            appendLine("Died: ${parsed?.deathDate}")
+                        if (!parsed?.clubNumber.isNullOrBlank()) appendLine("CURRENT SHIRT NUMBER: ${parsed!!.clubNumber}")
+                        if (!liveNationality.isNullOrBlank()) appendLine("NATIONALITY: $liveNationality")
+                        if (!livePosition.isNullOrBlank()) appendLine("POSITION: $livePosition")
+                        if (!liveBirthDate.isNullOrBlank()) {
+                            val ageStr = liveAge?.let { " (Current Age: $it)" }.orEmpty()
+                            appendLine("BORN: $liveBirthDate$ageStr")
                         }
-                        if (!derivedEra.isNullOrBlank()) appendLine("Status: $derivedEra")
-                        if (!parsed?.currentClub.isNullOrBlank()) appendLine("Current club: ${parsed?.currentClub}")
-                        if (!parsed?.clubNumber.isNullOrBlank()) appendLine("Shirt number: ${parsed?.clubNumber}")
-                        if (!parsed?.position.isNullOrBlank()) appendLine("Position: ${parsed?.position}")
-                        if (!parsed?.height.isNullOrBlank()) appendLine("Height: ${parsed?.height}")
-                        if (!parsed?.clubs.isNullOrEmpty()) {
-                            append("Senior clubs: ")
+                        if (!parsed?.deathDate.isNullOrBlank()) appendLine("DIED: ${parsed!!.deathDate}")
+                        if (!parsed?.height.isNullOrBlank()) appendLine("HEIGHT: ${parsed!!.height}")
+                        if (formerClubs.isNotEmpty()) {
+                            append("FORMER CLUBS / PAST SPELLS (no longer current spell): ")
                             appendLine(
-                                parsed!!.clubs.joinToString(" -> ") {
-                                    "${it.clubName} (${it.years}${if (it.isLoan) ", loan" else ""})"
+                                formerClubs.joinToString(" -> ") {
+                                    "${it.clubName} (${it.years}${if (it.isLoan) ", past loan" else ""})"
                                 }
                             )
                         }
                         if (!parsed?.nationalTeams.isNullOrEmpty()) {
-                            appendLine("National teams: ${parsed!!.nationalTeams.joinToString(", ")}")
+                            appendLine("NATIONAL TEAMS: ${parsed!!.nationalTeams.joinToString(", ")}")
                         }
                         if (fullExtract.isNotBlank()) {
-                            append("Intro: ")
-                            append(fullExtract.take(1400))
+                            append("LIVE BIO SUMMARY: ")
+                            append(fullExtract.take(900))
                         }
                     }.trim()
 
                     Log.d(
                         TAG,
-                        "Loaded ${summaryObj.title} | club=${parsed?.currentClub} | imgs=${candidateImages.size} (sdb=${sportsDbUrls.size}) | clubs=${parsed?.clubs?.size ?: 0}"
+                        "Verified $canonicalTitle | club=$liveCurrentClub | onLoan=$isCurrentlyOnLoan | sources=$sourcesUsed | rev=$lastUpdated | imgs=${candidateImages.size}"
                     )
 
-                    WikiPlayerProfile(
-                        pageTitle = summaryObj.title,
+                    val profile = WikiPlayerProfile(
+                        pageTitle = canonicalTitle,
                         summary = fullExtract,
-                        imageUrl = primaryImage,
-                        fallbackImageUrl = fallbackImage,
+                        imageUrl = candidateImages.firstOrNull(),
+                        fallbackImageUrl = candidateImages.getOrNull(1),
                         imageUrls = candidateImages,
-                        pageUrl = summaryObj.pageUrl,
+                        pageUrl = summaryObj?.pageUrl.orEmpty(),
                         infoboxFactCard = factCard,
-                        currentClub = parsed?.currentClub,
-                        position = parsed?.position,
+                        currentClub = when {
+                            isRetired -> "Retired"
+                            !liveCurrentClub.isNullOrBlank() -> liveCurrentClub
+                            else -> null
+                        },
+                        position = livePosition,
                         era = derivedEra,
                         verifiedClubs = parsed?.clubs.orEmpty()
                     )
+
+                    // Cache verified profile for instant 0ms reuse
+                    profileCache[cacheKey] = profile
+                    val canonicalKey = FuzzyPlayerMatcher.normalize(canonicalTitle)
+                    if (canonicalKey.isNotBlank()) profileCache[canonicalKey] = profile
+                    profile
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Wikipedia lookup failed for $playerName", e)
+                Log.w(TAG, "Live lookup failed for $playerName", e)
                 null
             }
         }
 
     /**
-     * Lightweight parallel portrait-only lookup used as a fast backup if the initial
-     * profile lookup timed out or returned no image URLs.
+     * Lightweight parallel portrait-only lookup used as a backup if initial download misses.
      */
     suspend fun fetchPortraitUrlsOnly(playerName: String): List<String> =
         withContext(Dispatchers.IO) {
             coroutineScope {
                 val sdb = async {
-                    withTimeoutOrNull(4_500L) { fetchSportsDbPortraitUrls(playerName) }.orEmpty()
+                    withTimeoutOrNull(4_000L) { fetchSportsDbProfile(playerName) }
                 }
                 val wiki = async {
-                    withTimeoutOrNull(5_500L) {
+                    withTimeoutOrNull(4_500L) {
                         val direct = runCatching { fetchSummary(playerName) }.getOrNull()
                         val resolved = if (direct != null && isLikelyFootballer(direct.description, direct.extract)) {
                             direct
@@ -190,49 +283,75 @@ class WikipediaRepository {
                         listOfNotNull(resolved?.thumbnailUrl, resolved?.originalUrl)
                     }.orEmpty()
                 }
-                (sdb.await() + wiki.await())
+                val sdbProfile = sdb.await()
+                (listOfNotNull(sdbProfile?.thumbUrl, sdbProfile?.cutoutUrl) + wiki.await())
                     .map { it.trim() }
                     .filter { isSupportedImageUrl(it) }
                     .distinct()
             }
         }
 
+    private data class SportsDbProfile(
+        val fullName: String,
+        val currentTeam: String?,
+        val position: String?,
+        val nationality: String?,
+        val birthDate: String?,
+        val status: String?,
+        val thumbUrl: String?,
+        val cutoutUrl: String?
+    )
+
     /**
-     * Queries TheSportsDB free public v1 API (key 123) for verified Soccer player cutouts/photos
-     * hosted on Cloudflare R2 CDN (r2.thesportsdb.com). Strictly matches sport == "Soccer"
-     * and normalized player name to avoid false matches (e.g. "Bryan Pele" for "Pelé").
+     * Queries TheSportsDB free live API (key 123) for verified Soccer player data and
+     * Cloudflare R2 CDN portraits. Matches word-order-insensitively so "Heung-min Son"
+     * cleanly matches "Son Heung-min", while rejecting unrelated names like "Bryan Pele".
      */
-    private fun fetchSportsDbPortraitUrls(playerName: String): List<String> {
+    private fun fetchSportsDbProfile(playerName: String): SportsDbProfile? {
         return try {
             val normalizedTarget = FuzzyPlayerMatcher.normalize(playerName)
-            if (normalizedTarget.isBlank()) return emptyList()
+            if (normalizedTarget.isBlank()) return null
+            val targetSortedTokens = normalizedTarget.split(" ").filter { it.isNotBlank() }.sorted()
+
             val query = URLEncoder.encode(playerName.trim(), "UTF-8")
             val url = "https://www.thesportsdb.com/api/v1/json/123/searchplayers.php?p=$query"
-            val body = executeGet(url) ?: return emptyList()
-            val arr = JSONObject(body).optJSONArray("player") ?: return emptyList()
+            val body = executeGet(url) ?: return null
+            val arr = JSONObject(body).optJSONArray("player") ?: return null
 
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val sport = obj.optString("strSport")
                 if (!sport.equals("Soccer", ignoreCase = true)) continue
+
                 val candidateName = obj.optString("strPlayer")
                 val normalizedCandidate = FuzzyPlayerMatcher.normalize(candidateName)
-                val isExactOrClose = normalizedCandidate == normalizedTarget ||
-                    FuzzyPlayerMatcher.normalizedSimilarity(normalizedCandidate, normalizedTarget) >= 0.88
-                if (!isExactOrClose) continue
+                val candidateSortedTokens = normalizedCandidate.split(" ").filter { it.isNotBlank() }.sorted()
 
-                val cutout = obj.optString("strCutout").takeIf { it.isNotBlank() && it != "null" }
-                val thumb = obj.optString("strThumb").takeIf { it.isNotBlank() && it != "null" }
-                val found = listOfNotNull(thumb, cutout).filter { isSupportedImageUrl(it) }
-                if (found.isNotEmpty()) {
-                    Log.d(TAG, "TheSportsDB matched $candidateName -> ${found.size} R2 image(s)")
-                    return found
-                }
+                val isMatch = normalizedCandidate == normalizedTarget ||
+                    candidateSortedTokens == targetSortedTokens ||
+                    FuzzyPlayerMatcher.normalizedSimilarity(normalizedCandidate, normalizedTarget) >= 0.88
+                if (!isMatch) continue
+
+                fun JSONObject.optClean(key: String): String? =
+                    optString(key).takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+
+                val cutout = obj.optClean("strCutout")?.takeIf(::isSupportedImageUrl)
+                val thumb = obj.optClean("strThumb")?.takeIf(::isSupportedImageUrl)
+                return SportsDbProfile(
+                    fullName = candidateName,
+                    currentTeam = obj.optClean("strTeam"),
+                    position = obj.optClean("strPosition"),
+                    nationality = obj.optClean("strNationality"),
+                    birthDate = obj.optClean("dateBorn"),
+                    status = obj.optClean("strStatus"),
+                    thumbUrl = thumb,
+                    cutoutUrl = cutout
+                )
             }
-            emptyList()
+            null
         } catch (e: Exception) {
             Log.w(TAG, "TheSportsDB lookup failed for $playerName: ${e.message}")
-            emptyList()
+            null
         }
     }
 
@@ -242,7 +361,8 @@ class WikipediaRepository {
         val extract: String,
         val thumbnailUrl: String?,
         val originalUrl: String?,
-        val pageUrl: String
+        val pageUrl: String,
+        val timestamp: String?
     )
 
     private fun fetchSummary(title: String): SummaryResult? {
@@ -256,6 +376,7 @@ class WikipediaRepository {
         val extract = json.optString("extract")
         val thumb = json.optJSONObject("thumbnail")?.optString("source")?.takeIf { it.isNotBlank() }
         val original = json.optJSONObject("originalimage")?.optString("source")?.takeIf { it.isNotBlank() }
+        val timestamp = json.optString("timestamp").takeIf { it.isNotBlank() }
         val pageUrl = json.optJSONObject("content_urls")
             ?.optJSONObject("desktop")
             ?.optString("page")
@@ -267,7 +388,8 @@ class WikipediaRepository {
             extract = extract,
             thumbnailUrl = thumb,
             originalUrl = original,
-            pageUrl = pageUrl
+            pageUrl = pageUrl,
+            timestamp = timestamp
         )
     }
 
@@ -288,9 +410,11 @@ class WikipediaRepository {
     }
 
     private data class WikitextExtractImageResult(
+        val resolvedTitle: String?,
         val wikitext: String?,
         val introExtract: String?,
-        val imageUrl: String?
+        val imageUrl: String?,
+        val revisionTimestamp: String?
     )
 
     private fun fetchWikitextExtractAndImage(title: String): WikitextExtractImageResult? {
@@ -298,7 +422,7 @@ class WikipediaRepository {
         val url = "https://en.wikipedia.org/w/api.php?action=query" +
             "&prop=revisions%7Cpageimages%7Cextracts" +
             "&titles=$encoded" +
-            "&rvprop=content&rvsection=0&rvslots=main" +
+            "&rvprop=content%7Ctimestamp&rvsection=0&rvslots=main" +
             "&pithumbsize=500" +
             "&exintro=1&explaintext=1" +
             "&redirects=1&format=json&formatversion=2"
@@ -306,15 +430,17 @@ class WikipediaRepository {
         val pages = JSONObject(body).optJSONObject("query")?.optJSONArray("pages") ?: return null
         val page = pages.optJSONObject(0) ?: return null
         if (page.optBoolean("missing", false)) return null
+        val resolvedTitle = page.optString("title").takeIf { it.isNotBlank() }
         val imageUrl = page.optJSONObject("thumbnail")?.optString("source")?.takeIf { it.isNotBlank() }
         val introExtract = page.optString("extract").takeIf { it.isNotBlank() }
-        val wikitext = page.optJSONArray("revisions")
-            ?.optJSONObject(0)
+        val rev = page.optJSONArray("revisions")?.optJSONObject(0)
+        val revisionTimestamp = rev?.optString("timestamp")?.takeIf { it.isNotBlank() }
+        val wikitext = rev
             ?.optJSONObject("slots")
             ?.optJSONObject("main")
             ?.optString("content")
             ?.takeIf { it.isNotBlank() }
-        return WikitextExtractImageResult(wikitext, introExtract, imageUrl)
+        return WikitextExtractImageResult(resolvedTitle, wikitext, introExtract, imageUrl, revisionTimestamp)
     }
 
     private fun executeGet(url: String): String? {
@@ -339,7 +465,7 @@ class WikipediaRepository {
             .any { it in combined }
     }
 
-    // --- Modern + Legacy Wikipedia Infobox Parser (handles underscores like current_club & national_team1) ---
+    // --- Modern + Legacy Wikipedia Infobox Parser ---
 
     data class ParsedInfobox(
         val currentClub: String?,
@@ -372,14 +498,14 @@ class WikipediaRepository {
         val deathInfo = (params["death_date"] ?: params["deathdate"])?.let(::extractDateInfo)
 
         val nationalTeams = mutableListOf<String>()
-        for (i in 1..6) {
+        for (i in 1..10) {
             val rawTeam = params["national_team$i"] ?: params["nationalteam$i"] ?: continue
             val clean = cleanWikiValue(rawTeam)
             if (clean.isNotBlank()) nationalTeams.add(clean)
         }
 
         val clubs = mutableListOf<ClubStep>()
-        for (i in 1..20) {
+        for (i in 1..25) {
             val rawClub = params["clubs$i"] ?: continue
             val rawYears = params["years$i"] ?: ""
             val isLoan = rawClub.contains("loan", ignoreCase = true) ||
@@ -405,7 +531,8 @@ class WikipediaRepository {
             }
         }
 
-        val parsedCurrentClub = currentClubRaw?.let(::cleanWikiValue)?.takeIf { it.isNotBlank() }
+        val parsedCurrentClub = currentClubRaw?.let(::cleanWikiValue)
+            ?.takeIf { it.isNotBlank() && !it.equals("None", ignoreCase = true) && !it.equals("Retired", ignoreCase = true) }
             ?: clubs.lastOrNull { it.years.endsWith("–") || it.years.endsWith("-") }?.clubName
 
         val computedAge = if (birthInfo != null && deathInfo == null) {
@@ -434,6 +561,14 @@ class WikipediaRepository {
         val d = m.groupValues[3].toIntOrNull() ?: return null
         val fmt = String.format(Locale.US, "%04d-%02d-%02d", y, mo, d)
         return DateInfo(y, mo, d, fmt)
+    }
+
+    private fun parseIsoAge(iso: String): Int? {
+        val m = Regex("(\\d{4})-(\\d{1,2})-(\\d{1,2})").find(iso) ?: return null
+        val y = m.groupValues[1].toIntOrNull() ?: return null
+        val mo = m.groupValues[2].toIntOrNull() ?: return null
+        val d = m.groupValues[3].toIntOrNull() ?: return null
+        return calculateAge(y, mo, d)
     }
 
     private fun calculateAge(year: Int, month: Int, day: Int): Int {

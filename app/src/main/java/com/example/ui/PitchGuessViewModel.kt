@@ -143,10 +143,12 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
                     if (wiki.imageUrls.isNotEmpty()) {
                         PlayerImagePreloader.preload(appContext, wiki.imageUrls)
                     }
+                    val liveFunFact = extractLiveBioSnippet(wiki.summary) ?: basePlayer.funFact
                     basePlayer.copy(
                         currentOrNotableClub = wiki.currentClub ?: basePlayer.currentOrNotableClub,
                         position = wiki.position ?: basePlayer.position,
                         era = wiki.era ?: basePlayer.era,
+                        funFact = liveFunFact,
                         imageUrl = wiki.imageUrl,
                         fallbackImageUrl = wiki.fallbackImageUrl,
                         imageUrls = wiki.imageUrls,
@@ -273,8 +275,31 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
 
         viewModelScope.launch {
             try {
-                // Use the latest Wikipedia-enriched player snapshot if ready
-                val latestPlayer = _fifteenState.value.player ?: player
+                // Guarantee live Wikipedia + TheSportsDB reference before answering if startup missed
+                var latestPlayer = _fifteenState.value.player ?: player
+                if (!latestPlayer.isWikiVerified) {
+                    val liveProfile = withTimeoutOrNull(4_500L) {
+                        wikiRepository.fetchPlayerProfile(latestPlayer.fullName)
+                    }
+                    if (liveProfile != null) {
+                        latestPlayer = latestPlayer.copy(
+                            currentOrNotableClub = liveProfile.currentClub ?: latestPlayer.currentOrNotableClub,
+                            position = liveProfile.position ?: latestPlayer.position,
+                            era = liveProfile.era ?: latestPlayer.era,
+                            funFact = extractLiveBioSnippet(liveProfile.summary) ?: latestPlayer.funFact,
+                            imageUrl = liveProfile.imageUrl ?: latestPlayer.imageUrl,
+                            fallbackImageUrl = liveProfile.fallbackImageUrl ?: latestPlayer.fallbackImageUrl,
+                            imageUrls = liveProfile.imageUrls.ifEmpty { latestPlayer.imageUrls },
+                            wikiUrl = liveProfile.pageUrl.takeIf { it.isNotBlank() } ?: latestPlayer.wikiUrl,
+                            wikiFactCard = liveProfile.infoboxFactCard,
+                            isWikiVerified = liveProfile.infoboxFactCard.isNotBlank()
+                        )
+                        _fifteenState.update { current ->
+                            if (current.player?.fullName != latestPlayer.fullName) current
+                            else current.copy(player = latestPlayer)
+                        }
+                    }
+                }
                 val answer = aiRepository.answerYesNo(latestPlayer, question)
                 yesNoCache[cacheKey] = answer
                 soundManager.play(if (answer == YesNoAnswer.YES) GameSound.YES else GameSound.NO)
@@ -456,6 +481,7 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
                     currentOrNotableClub = wiki?.currentClub ?: rawChallenge.player.currentOrNotableClub,
                     position = wiki?.position ?: rawChallenge.player.position,
                     era = wiki?.era ?: rawChallenge.player.era,
+                    funFact = wiki?.summary?.let(::extractLiveBioSnippet) ?: rawChallenge.player.funFact,
                     imageUrl = wiki?.imageUrl,
                     fallbackImageUrl = wiki?.fallbackImageUrl,
                     imageUrls = wiki?.imageUrls.orEmpty(),
@@ -787,6 +813,18 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
                 isPortraitLoading = false
             )
         }
+    }
+
+    private fun extractLiveBioSnippet(summary: String): String? {
+        val clean = summary.replace(Regex("\\s+"), " ").trim()
+        if (clean.length < 25) return null
+        val sentences = clean.split(Regex("(?<=[.!?])\\s+"))
+        val first = sentences.firstOrNull().orEmpty()
+        return if (first.length < 180 && sentences.size >= 2) {
+            "$first ${sentences[1]}".take(260)
+        } else {
+            first.take(260)
+        }.takeIf { it.isNotBlank() }
     }
 
     private fun rememberPlayer(name: String) {

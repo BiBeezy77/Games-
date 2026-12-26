@@ -660,7 +660,7 @@ fun RoundResultCard(
                 ) {
                     Icon(Icons.Rounded.Verified, null, tint = FloodlightCyan, modifier = Modifier.size(14.dp))
                     Text(
-                        text = "Wikipedia Verified • Photo & Facts",
+                        text = "Live Verified • Wikipedia + TheSportsDB",
                         style = MaterialTheme.typography.labelSmall,
                         color = FloodlightCyan
                     )

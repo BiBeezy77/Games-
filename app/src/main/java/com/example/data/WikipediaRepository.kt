@@ -18,35 +18,56 @@ import java.util.concurrent.ConcurrentHashMap
 private const val TAG = "WikipediaRepo"
 
 /**
- * Fetches live, up-to-date footballer biographies, current clubs, loan status, former clubs,
- * exact ages, portraits, and verified senior career histories in parallel from three fast sources:
- *   1) Wikipedia REST Summary API (~55 ms)
- *   2) Wikipedia MediaWiki lead infobox + revision timestamp + 500px photo (~300 ms)
- *   3) TheSportsDB live v1 API (~66 ms, independent database + R2 CDN portraits)
+ * Fetches live, up-to-date footballer profiles, current playing clubs, retirement status,
+ * coaching vs playing distinction, exact ages, portraits, and senior career histories in
+ * parallel from FOUR independent sources:
+ *   1) Transfermarkt live API (PRIMARY authority for current club, retirement, last club,
+ *      contract dates, transfers, and portraits)
+ *   2) Wikipedia REST Summary API (~55 ms, bio + timestamp + photo)
+ *   3) Wikipedia MediaWiki lead infobox (~300 ms, national teams + senior clubs + coaching roles)
+ *   4) TheSportsDB live v1 API (~66 ms, R2 CDN cutouts/thumbs + secondary cross-check)
  *
- * IMPORTANT: Never rewrites thumb.wikimedia.org width paths (arbitrary widths return HTTP 400).
- * Always uses exact unmodified URLs returned by the APIs.
+ * IMPORTANT: Never treats a coaching/assistant-manager/executive role as an active playing club,
+ * and never rewrites thumb.wikimedia.org width paths (arbitrary widths return HTTP 400).
  */
-class WikipediaRepository {
+class WikipediaRepository(
+    private val transfermarktRepo: TransfermarktRepository = TransfermarktRepository()
+) {
 
     private val client = PitchNetwork.apiClient
     private val profileCache = ConcurrentHashMap<String, WikiPlayerProfile>()
 
     fun clearCache() {
         profileCache.clear()
+        transfermarktRepo.clearCache()
     }
 
-    suspend fun fetchPlayerProfile(playerName: String): WikiPlayerProfile? =
+    suspend fun fetchPlayerProfile(
+        playerName: String,
+        preferredNationality: String? = null,
+        includeTransfers: Boolean = false
+    ): WikiPlayerProfile? =
         withContext(Dispatchers.IO) {
-            val cacheKey = FuzzyPlayerMatcher.normalize(playerName)
+            val baseKey = FuzzyPlayerMatcher.normalize(playerName)
+            val cacheKey = if (includeTransfers) "$baseKey|tr" else baseKey
             profileCache[cacheKey]?.let { cached ->
-                Log.d(TAG, "Cache hit (0ms) for ${cached.pageTitle}")
+                Log.d(TAG, "Cache hit (0ms) for ${cached.pageTitle} (transfers=$includeTransfers)")
                 return@withContext cached
+            }
+            if (!includeTransfers) {
+                profileCache["$baseKey|tr"]?.let { cached ->
+                    return@withContext cached
+                }
             }
 
             try {
                 coroutineScope {
-                    // Fire ALL THREE independent live references simultaneously!
+                    // Fire ALL independent live references simultaneously!
+                    val tmDeferred = async {
+                        withTimeoutOrNull(6_000L) {
+                            transfermarktRepo.fetchPlayerProfile(playerName, preferredNationality)
+                        }
+                    }
                     val summaryDeferred = async {
                         withTimeoutOrNull(4_500L) { runCatching { fetchSummary(playerName) }.getOrNull() }
                     }
@@ -57,9 +78,17 @@ class WikipediaRepository {
                         withTimeoutOrNull(4_000L) { fetchSportsDbProfile(playerName) }
                     }
 
+                    val tmProfile = tmDeferred.await()
                     val directSummary = summaryDeferred.await()
                     val directWiki = wikitextDeferred.await()
                     val sportsDb = sportsDbDeferred.await()
+
+                    // Optionally fetch Transfermarkt's exact senior transfer list for Career Path mode
+                    val tmTransfers = if (includeTransfers && tmProfile != null) {
+                        withTimeoutOrNull(6_500L) {
+                            transfermarktRepo.fetchTransferHistory(tmProfile.id)
+                        }
+                    } else null
 
                     // Resolve disambiguations or non-footballer matches only when the direct lookup missed
                     var summaryObj = directSummary?.takeIf { isLikelyFootballer(it.description, it.extract) }
@@ -88,95 +117,166 @@ class WikipediaRepository {
                         wikiData = directWiki
                     }
 
-                    // If we resolved a different canonical Wikipedia title than the query, fetch its infobox once
-                    val canonicalTitle = summaryObj?.title ?: wikiData?.resolvedTitle ?: sportsDb?.fullName ?: playerName
+                    val canonicalTitle = tmProfile?.name
+                        ?: summaryObj?.title
+                        ?: wikiData?.resolvedTitle
+                        ?: sportsDb?.fullName
+                        ?: playerName
+
                     if (wikiData == null && summaryObj != null) {
                         wikiData = withTimeoutOrNull(4_500L) {
                             runCatching { fetchWikitextExtractAndImage(summaryObj.title) }.getOrNull()
                         }
                     }
 
-                    if (summaryObj == null && wikiData == null && sportsDb == null) {
+                    if (tmProfile == null && summaryObj == null && wikiData == null && sportsDb == null) {
                         return@coroutineScope null
                     }
 
                     val parsed = wikiData?.wikitext?.let { parseInfobox(it) }
                     val todayLabel = SimpleDateFormat("MMMM yyyy", Locale.US).format(Date())
+                    val fullExtract = wikiData?.introExtract?.takeIf { it.isNotBlank() }
+                        ?: summaryObj?.extract.orEmpty()
 
-                    // --- Authoritative live cross-check (Wikipedia infobox + TheSportsDB) ---
-                    val sdbTeam = sportsDb?.currentTeam
-                        ?.takeIf { it.isNotBlank() && !it.startsWith("_Retired", ignoreCase = true) && !it.equals("Free Agent", ignoreCase = true) && !it.equals("No team", ignoreCase = true) }
-                    val sdbIsRetired = sportsDb?.currentTeam?.startsWith("_Retired", ignoreCase = true) == true ||
-                        sportsDb?.status?.equals("Retired", ignoreCase = true) == true
+                    // --- Guard against coaching / manager / executive roles disguised as current_club ---
+                    val wikiCurrentClubRaw = parsed?.currentClubRaw
+                    val wikiCurrentIsNonPlayingRole = !wikiCurrentClubRaw.isNullOrBlank() &&
+                        isNonPlayingRoleText(wikiCurrentClubRaw)
+                    val wikiBioSaysRetired = isRetiredBioText(fullExtract) ||
+                        !parsed?.managerClubs.isNullOrEmpty() && !parsed?.hasOngoingPlayingSpell.orFalse()
+                    val wikiPlayingClubClean = if (!wikiCurrentIsNonPlayingRole && !wikiBioSaysRetired) {
+                        parsed?.currentClub
+                    } else null
 
-                    val latestSpell = parsed?.clubs?.lastOrNull()
-                    val latestSpellActive = latestSpell != null &&
-                        (latestSpell.years.endsWith("–") || latestSpell.years.endsWith("-"))
+                    val sdbStatusLower = sportsDb?.status.orEmpty().lowercase(Locale.US)
+                    val sdbIsNonPlaying = listOf("coach", "manager", "retired", "deceased", "referee", "executive", "director")
+                        .any { it in sdbStatusLower } ||
+                        sportsDb?.currentTeam?.startsWith("_Retired", ignoreCase = true) == true
+                    val sdbPlayingTeam = sportsDb?.currentTeam
+                        ?.takeIf {
+                            !sdbIsNonPlaying &&
+                                it.isNotBlank() &&
+                                !it.equals("Free Agent", ignoreCase = true) &&
+                                !it.equals("No team", ignoreCase = true) &&
+                                !isNonPlayingRoleText(it)
+                        }
 
-                    val liveCurrentClub: String? = when {
-                        !parsed?.currentClub.isNullOrBlank() -> parsed!!.currentClub
-                        latestSpellActive -> latestSpell!!.clubName
-                        !sdbTeam.isNullOrBlank() -> sdbTeam
-                        else -> null
-                    }
+                    val latestWikiSpell = parsed?.clubs?.lastOrNull()
+                    val latestWikiSpellActive = latestWikiSpell != null &&
+                        (latestWikiSpell.years.endsWith("–") || latestWikiSpell.years.endsWith("-"))
 
-                    val isDeceased = !parsed?.deathDate.isNullOrBlank()
-                    val isRetired = when {
+                    // --- Authoritative playing status & current club (Transfermarkt FIRST!) ---
+                    val isDeceased = tmProfile?.isDeceased == true || !parsed?.deathDate.isNullOrBlank()
+
+                    val isRetired: Boolean = when {
                         isDeceased -> true
-                        !liveCurrentClub.isNullOrBlank() -> false
-                        !parsed?.currentClub.isNullOrBlank() -> false
-                        sdbIsRetired -> true
-                        !parsed?.clubs.isNullOrEmpty() && !latestSpellActive -> true
+                        tmProfile != null -> tmProfile.isRetired
+                        wikiBioSaysRetired -> true
+                        !wikiPlayingClubClean.isNullOrBlank() -> false
+                        latestWikiSpellActive -> false
+                        sdbStatusLower.contains("retired") || sdbStatusLower.contains("deceased") -> true
+                        !parsed?.clubs.isNullOrEmpty() && !latestWikiSpellActive -> true
+                        sdbIsNonPlaying -> true
                         else -> false
                     }
 
+                    val isFreeAgent: Boolean = !isRetired && (tmProfile?.isFreeAgent == true)
+
+                    val liveCurrentClub: String? = when {
+                        isRetired || isFreeAgent -> null
+                        // Transfermarkt is #1 authoritative source for current playing club!
+                        tmProfile != null && !tmProfile.currentClub.isNullOrBlank() -> tmProfile.currentClub
+                        !wikiPlayingClubClean.isNullOrBlank() -> wikiPlayingClubClean
+                        latestWikiSpellActive -> latestWikiSpell!!.clubName
+                        !sdbPlayingTeam.isNullOrBlank() -> sdbPlayingTeam
+                        else -> null
+                    }
+
+                    val lastClubBeforeRetiring: String? = when {
+                        !isRetired -> null
+                        !tmProfile?.lastClubBeforeRetirement.isNullOrBlank() -> tmProfile!!.lastClubBeforeRetirement
+                        !parsed?.clubs.isNullOrEmpty() -> parsed!!.clubs.last().clubName
+                        else -> null
+                    }
+
+                    val coachingRoleNote: String? = when {
+                        wikiCurrentIsNonPlayingRole -> cleanWikiValue(wikiCurrentClubRaw!!)
+                        !parsed?.managerClubs.isNullOrEmpty() -> parsed!!.managerClubs.last()
+                        sdbIsNonPlaying && !sportsDb?.currentTeam.isNullOrBlank() &&
+                            !sportsDb!!.currentTeam!!.startsWith("_Retired", ignoreCase = true) ->
+                            "${sportsDb.currentTeam} (${sportsDb.status ?: "coaching/staff"})"
+                        else -> null
+                    }
+
+                    // Loan check: prefer Transfermarkt's live transferType over Wikipedia text
                     val isCurrentlyOnLoan: Boolean = when {
-                        isRetired -> false
-                        // Only currently on loan if the VERY LATEST ongoing spell is marked as a loan
-                        latestSpellActive -> latestSpell!!.isLoan
+                        isRetired || isFreeAgent -> false
+                        tmTransfers != null -> tmTransfers.isCurrentlyOnLoan
+                        tmProfile != null -> {
+                            // If TM shows player permanently at a club different from an old wiki loan, NEVER mark on loan
+                            val latestMatchesTm = latestWikiSpellActive &&
+                                clubsRoughlyMatch(latestWikiSpell!!.clubName, tmProfile.currentClub.orEmpty())
+                            latestMatchesTm && latestWikiSpell!!.isLoan
+                        }
+                        latestWikiSpellActive -> latestWikiSpell!!.isLoan
                         else -> false
                     }
 
                     val derivedEra = when {
                         isDeceased -> "Deceased / Historic"
-                        isRetired -> "Retired"
+                        isRetired -> {
+                            val since = tmProfile?.retiredSince?.take(4)
+                            if (!since.isNullOrBlank()) "Retired (since $since)" else "Retired"
+                        }
+                        isFreeAgent -> "Free Agent (unattached as of $todayLabel)"
                         !liveCurrentClub.isNullOrBlank() -> "Active (as of $todayLabel)"
                         else -> null
                     }
 
-                    // Separate CURRENT club vs FORMER clubs so the AI never confuses Spurs/Man Utd with active clubs!
+                    // Senior club list: prefer Transfermarkt transfers if available and >= 2 clubs, else Wikipedia infobox
+                    val verifiedClubs: List<ClubStep> = when {
+                        tmTransfers != null && tmTransfers.seniorClubs.size >= 2 -> tmTransfers.seniorClubs
+                        !parsed?.clubs.isNullOrEmpty() -> parsed!!.clubs
+                        tmTransfers != null -> tmTransfers.seniorClubs
+                        else -> emptyList()
+                    }
+
+                    // Separate CURRENT playing club vs FORMER clubs cleanly
                     val normCurrent = liveCurrentClub?.let(FuzzyPlayerMatcher::normalize).orEmpty()
-                    val formerClubs = parsed?.clubs.orEmpty().filter { step ->
-                        val isOngoingCurrent = (step.years.endsWith("–") || step.years.endsWith("-")) &&
+                    val formerClubs = verifiedClubs.filter { step ->
+                        val isOngoingCurrent = !isRetired &&
+                            (step.years.endsWith("–") || step.years.endsWith("-")) &&
                             normCurrent.isNotBlank() &&
-                            (FuzzyPlayerMatcher.normalize(step.clubName) == normCurrent ||
-                                FuzzyPlayerMatcher.normalize(step.clubName).contains(normCurrent) ||
-                                normCurrent.contains(FuzzyPlayerMatcher.normalize(step.clubName)))
+                            clubsRoughlyMatch(step.clubName, liveCurrentClub.orEmpty())
                         !isOngoingCurrent
                     }
 
-                    val livePosition = parsed?.position ?: sportsDb?.position
-                    val liveBirthDate = parsed?.birthDate ?: sportsDb?.birthDate
-                    val liveAge = parsed?.ageYears ?: sportsDb?.birthDate?.let(::parseIsoAge)
-                    val liveNationality = sportsDb?.nationality
+                    val livePosition = tmProfile?.positionMain ?: parsed?.position ?: sportsDb?.position
+                    val liveBirthDate = tmProfile?.dateOfBirth ?: parsed?.birthDate ?: sportsDb?.birthDate
+                    val liveAge = tmProfile?.age ?: parsed?.ageYears ?: sportsDb?.birthDate?.let(::parseIsoAge)
+                    val liveNationality = tmProfile?.citizenships?.joinToString(" / ")
+                        ?.takeIf { it.isNotBlank() }
+                        ?: sportsDb?.nationality
+                    val liveHeight = tmProfile?.heightCm?.let { "$it cm" } ?: parsed?.height
 
-                    val sourcesUsed = buildList {
+                    val sourcesList = buildList {
+                        if (tmProfile != null) add("Transfermarkt")
                         if (parsed != null || summaryObj != null) add("Wikipedia")
                         if (sportsDb != null) add("TheSportsDB")
-                    }.joinToString(" + ")
+                    }
+                    val sourcesUsed = sourcesList.joinToString(" + ")
 
                     val lastUpdated = listOfNotNull(
+                        tmProfile?.updatedAt?.take(10),
                         wikiData?.revisionTimestamp?.take(10),
                         summaryObj?.timestamp?.take(10)
                     ).maxOrNull() ?: todayLabel
 
-                    val fullExtract = wikiData?.introExtract?.takeIf { it.isNotBlank() }
-                        ?: summaryObj?.extract.orEmpty()
-
-                    // Collect ALL distinct exact image URLs across independent CDNs
+                    // Collect ALL distinct exact portrait URLs across independent CDNs
                     val candidateImages = buildList {
                         sportsDb?.thumbUrl?.let(::add)
                         sportsDb?.cutoutUrl?.let(::add)
+                        tmProfile?.imageUrl?.let(::add)
                         wikiData?.imageUrl?.let(::add)
                         summaryObj?.thumbnailUrl?.let(::add)
                         summaryObj?.originalUrl?.let(::add)
@@ -189,33 +289,49 @@ class WikipediaRepository {
                         appendLine("VERIFIED LIVE SOURCES ($sourcesUsed | updated $lastUpdated | today $todayLabel):")
                         appendLine("NAME: $canonicalTitle")
                         if (!derivedEra.isNullOrBlank()) appendLine("PLAYING STATUS: $derivedEra")
-                        if (isRetired) {
-                            appendLine("CURRENT CLUB RIGHT NOW: NONE (RETIRED)")
-                            appendLine("IS CURRENTLY ON LOAN?: NO")
-                        } else if (!liveCurrentClub.isNullOrBlank()) {
-                            val agreementNote = if (!sdbTeam.isNullOrBlank() &&
-                                FuzzyPlayerMatcher.normalize(sdbTeam) == FuzzyPlayerMatcher.normalize(liveCurrentClub)
-                            ) " [Confirmed by Wikipedia & TheSportsDB]" else ""
-                            val loanTag = if (isCurrentlyOnLoan) " (ON LOAN)" else " (PERMANENT — NOT on loan)"
-                            appendLine("CURRENT CLUB RIGHT NOW: $liveCurrentClub$loanTag$agreementNote")
-                            appendLine("IS CURRENTLY ON LOAN?: ${if (isCurrentlyOnLoan) "YES" else "NO"}")
-                            if (!sdbTeam.isNullOrBlank() &&
-                                FuzzyPlayerMatcher.normalize(sdbTeam) != FuzzyPlayerMatcher.normalize(liveCurrentClub)
-                            ) {
-                                appendLine("THESPORTSDB LISTED CLUB: $sdbTeam")
+                        when {
+                            isRetired -> {
+                                appendLine("CURRENT PLAYING CLUB RIGHT NOW: NONE (RETIRED AS A PLAYER)")
+                                if (!lastClubBeforeRetiring.isNullOrBlank()) {
+                                    appendLine("LAST CLUB BEFORE RETIRING: $lastClubBeforeRetiring")
+                                }
+                                appendLine("IS CURRENTLY ON LOAN?: NO")
+                            }
+                            isFreeAgent -> {
+                                appendLine("CURRENT PLAYING CLUB RIGHT NOW: NONE (FREE AGENT / WITHOUT CLUB)")
+                                appendLine("IS CURRENTLY ON LOAN?: NO")
+                            }
+                            !liveCurrentClub.isNullOrBlank() -> {
+                                val tmTag = if (tmProfile?.currentClub != null) " [Confirmed by Transfermarkt]" else ""
+                                val loanTag = if (isCurrentlyOnLoan) " (ON LOAN)" else " (PERMANENT — NOT on loan)"
+                                appendLine("CURRENT PLAYING CLUB RIGHT NOW: $liveCurrentClub$loanTag$tmTag")
+                                if (!tmProfile?.clubJoined.isNullOrBlank()) {
+                                    appendLine("JOINED CURRENT CLUB: ${tmProfile.clubJoined}")
+                                }
+                                if (!tmProfile?.contractExpires.isNullOrBlank()) {
+                                    appendLine("CONTRACT EXPIRES: ${tmProfile.contractExpires}")
+                                }
+                                appendLine("IS CURRENTLY ON LOAN?: ${if (isCurrentlyOnLoan) "YES" else "NO"}")
                             }
                         }
-                        if (!parsed?.clubNumber.isNullOrBlank()) appendLine("CURRENT SHIRT NUMBER: ${parsed!!.clubNumber}")
+                        if (!coachingRoleNote.isNullOrBlank()) {
+                            appendLine("NON-PLAYING / COACHING ROLE (NOT his playing club! Do NOT answer YES to 'Does he play for this club?'): $coachingRoleNote")
+                        }
+                        if (!tmProfile?.shirtNumber.isNullOrBlank() && !isRetired) {
+                            appendLine("CURRENT SHIRT NUMBER: ${tmProfile!!.shirtNumber}")
+                        }
                         if (!liveNationality.isNullOrBlank()) appendLine("NATIONALITY: $liveNationality")
                         if (!livePosition.isNullOrBlank()) appendLine("POSITION: $livePosition")
+                        if (!tmProfile?.preferredFoot.isNullOrBlank()) appendLine("PREFERRED FOOT: ${tmProfile!!.preferredFoot}")
                         if (!liveBirthDate.isNullOrBlank()) {
                             val ageStr = liveAge?.let { " (Current Age: $it)" }.orEmpty()
                             appendLine("BORN: $liveBirthDate$ageStr")
                         }
-                        if (!parsed?.deathDate.isNullOrBlank()) appendLine("DIED: ${parsed!!.deathDate}")
-                        if (!parsed?.height.isNullOrBlank()) appendLine("HEIGHT: ${parsed!!.height}")
+                        val deathDate = tmProfile?.dateOfDeath ?: parsed?.deathDate
+                        if (!deathDate.isNullOrBlank()) appendLine("DIED: $deathDate")
+                        if (!liveHeight.isNullOrBlank()) appendLine("HEIGHT: $liveHeight")
                         if (formerClubs.isNotEmpty()) {
-                            append("FORMER CLUBS / PAST SPELLS (no longer current spell): ")
+                            append("FORMER CLUBS / PAST SPELLS (no longer current playing club): ")
                             appendLine(
                                 formerClubs.joinToString(" -> ") {
                                     "${it.clubName} (${it.years}${if (it.isLoan) ", past loan" else ""})"
@@ -227,14 +343,21 @@ class WikipediaRepository {
                         }
                         if (fullExtract.isNotBlank()) {
                             append("LIVE BIO SUMMARY: ")
-                            append(fullExtract.take(900))
+                            append(fullExtract.take(850))
                         }
                     }.trim()
 
                     Log.d(
                         TAG,
-                        "Verified $canonicalTitle | club=$liveCurrentClub | onLoan=$isCurrentlyOnLoan | sources=$sourcesUsed | rev=$lastUpdated | imgs=${candidateImages.size}"
+                        "Verified $canonicalTitle | club=$liveCurrentClub | retired=$isRetired | lastClub=$lastClubBeforeRetiring | onLoan=$isCurrentlyOnLoan | sources=$sourcesUsed | imgs=${candidateImages.size}"
                     )
+
+                    val displayClub = when {
+                        isRetired -> if (!lastClubBeforeRetiring.isNullOrBlank()) "Retired (Last: $lastClubBeforeRetiring)" else "Retired"
+                        isFreeAgent -> "Free Agent"
+                        !liveCurrentClub.isNullOrBlank() -> liveCurrentClub
+                        else -> null
+                    }
 
                     val profile = WikiPlayerProfile(
                         pageTitle = canonicalTitle,
@@ -244,20 +367,20 @@ class WikipediaRepository {
                         imageUrls = candidateImages,
                         pageUrl = summaryObj?.pageUrl.orEmpty(),
                         infoboxFactCard = factCard,
-                        currentClub = when {
-                            isRetired -> "Retired"
-                            !liveCurrentClub.isNullOrBlank() -> liveCurrentClub
-                            else -> null
-                        },
+                        currentClub = displayClub,
                         position = livePosition,
                         era = derivedEra,
-                        verifiedClubs = parsed?.clubs.orEmpty()
+                        verifiedClubs = verifiedClubs,
+                        sourceLabel = "Live Verified • $sourcesUsed",
+                        isRetired = isRetired,
+                        lastClub = lastClubBeforeRetiring
                     )
 
-                    // Cache verified profile for instant 0ms reuse
                     profileCache[cacheKey] = profile
                     val canonicalKey = FuzzyPlayerMatcher.normalize(canonicalTitle)
-                    if (canonicalKey.isNotBlank()) profileCache[canonicalKey] = profile
+                    if (canonicalKey.isNotBlank()) {
+                        profileCache[if (includeTransfers) "$canonicalKey|tr" else canonicalKey] = profile
+                    }
                     profile
                 }
             } catch (e: Exception) {
@@ -275,6 +398,9 @@ class WikipediaRepository {
                 val sdb = async {
                     withTimeoutOrNull(4_000L) { fetchSportsDbProfile(playerName) }
                 }
+                val tm = async {
+                    withTimeoutOrNull(4_500L) { transfermarktRepo.fetchPlayerProfile(playerName)?.imageUrl }
+                }
                 val wiki = async {
                     withTimeoutOrNull(4_500L) {
                         val direct = runCatching { fetchSummary(playerName) }.getOrNull()
@@ -288,12 +414,39 @@ class WikipediaRepository {
                     }.orEmpty()
                 }
                 val sdbProfile = sdb.await()
-                (listOfNotNull(sdbProfile?.thumbUrl, sdbProfile?.cutoutUrl) + wiki.await())
+                val tmImg = tm.await()
+                (listOfNotNull(sdbProfile?.thumbUrl, sdbProfile?.cutoutUrl, tmImg) + wiki.await())
                     .map { it.trim() }
                     .filter { isSupportedImageUrl(it) }
                     .distinct()
             }
         }
+
+    private fun Boolean?.orFalse(): Boolean = this == true
+
+    private fun clubsRoughlyMatch(a: String, b: String): Boolean {
+        val na = FuzzyPlayerMatcher.normalize(a)
+        val nb = FuzzyPlayerMatcher.normalize(b)
+        if (na.isBlank() || nb.isBlank()) return false
+        return na == nb || na.contains(nb) || nb.contains(na)
+    }
+
+    private fun isNonPlayingRoleText(raw: String): Boolean {
+        val lower = raw.lowercase(Locale.US)
+        return NON_PLAYING_ROLE_KEYWORDS.any { it in lower }
+    }
+
+    private fun isRetiredBioText(extract: String): Boolean {
+        val firstSentence = extract.lowercase(Locale.US).take(220)
+        return listOf(
+            "former professional footballer",
+            "former footballer",
+            "former soccer player",
+            "retired professional footballer",
+            "retired footballer",
+            "retired soccer player"
+        ).any { it in firstSentence }
+    }
 
     private data class SportsDbProfile(
         val fullName: String,
@@ -306,11 +459,6 @@ class WikipediaRepository {
         val cutoutUrl: String?
     )
 
-    /**
-     * Queries TheSportsDB free live API (key 123) for verified Soccer player data and
-     * Cloudflare R2 CDN portraits. Matches word-order-insensitively so "Heung-min Son"
-     * cleanly matches "Son Heung-min", while rejecting unrelated names like "Bryan Pele".
-     */
     private fun fetchSportsDbProfile(playerName: String): SportsDbProfile? {
         return try {
             val normalizedTarget = FuzzyPlayerMatcher.normalize(playerName)
@@ -459,12 +607,12 @@ class WikipediaRepository {
     }
 
     private fun isSupportedImageUrl(url: String): Boolean {
-        val path = url.substringBefore('?').lowercase()
+        val path = url.substringBefore('?').lowercase(Locale.US)
         return path.endsWith(".jpg") || path.endsWith(".jpeg") || path.endsWith(".png") || path.endsWith(".webp")
     }
 
     private fun isLikelyFootballer(description: String, extract: String): Boolean {
-        val combined = "$description $extract".lowercase()
+        val combined = "$description $extract".lowercase(Locale.US)
         return listOf("football", "soccer", "striker", "midfielder", "defender", "goalkeeper", "winger", "forward")
             .any { it in combined }
     }
@@ -472,6 +620,7 @@ class WikipediaRepository {
     // --- Modern + Legacy Wikipedia Infobox Parser ---
 
     data class ParsedInfobox(
+        val currentClubRaw: String?,
         val currentClub: String?,
         val clubNumber: String?,
         val birthDate: String?,
@@ -480,6 +629,8 @@ class WikipediaRepository {
         val position: String?,
         val height: String?,
         val nationalTeams: List<String>,
+        val managerClubs: List<String>,
+        val hasOngoingPlayingSpell: Boolean,
         val clubs: List<ClubStep>
     )
 
@@ -487,7 +638,7 @@ class WikipediaRepository {
         val params = mutableMapOf<String, String>()
         val paramRegex = Regex("^\\s*\\|\\s*([a-zA-Z0-9_]+)\\s*=\\s*(.*)$", RegexOption.MULTILINE)
         for (match in paramRegex.findAll(wikitext)) {
-            val key = match.groupValues[1].lowercase()
+            val key = match.groupValues[1].lowercase(Locale.US)
             val value = match.groupValues[2].trim()
             if (value.isNotBlank() && !params.containsKey(key)) {
                 params[key] = value
@@ -506,6 +657,13 @@ class WikipediaRepository {
             val rawTeam = params["national_team$i"] ?: params["nationalteam$i"] ?: continue
             val clean = cleanWikiValue(rawTeam)
             if (clean.isNotBlank()) nationalTeams.add(clean)
+        }
+
+        val managerClubs = mutableListOf<String>()
+        for (i in 1..10) {
+            val rawMgr = params["manager_clubs$i"] ?: params["managerclubs$i"] ?: continue
+            val clean = cleanWikiValue(rawMgr)
+            if (clean.isNotBlank()) managerClubs.add(clean)
         }
 
         val clubs = mutableListOf<ClubStep>()
@@ -535,8 +693,15 @@ class WikipediaRepository {
             }
         }
 
+        val hasOngoingPlayingSpell = clubs.any { it.years.endsWith("–") || it.years.endsWith("-") }
+
         val parsedCurrentClub = currentClubRaw?.let(::cleanWikiValue)
-            ?.takeIf { it.isNotBlank() && !it.equals("None", ignoreCase = true) && !it.equals("Retired", ignoreCase = true) }
+            ?.takeIf {
+                it.isNotBlank() &&
+                    !it.equals("None", ignoreCase = true) &&
+                    !it.equals("Retired", ignoreCase = true) &&
+                    !isNonPlayingRoleText(it)
+            }
             ?: clubs.lastOrNull { it.years.endsWith("–") || it.years.endsWith("-") }?.clubName
 
         val computedAge = if (birthInfo != null && deathInfo == null) {
@@ -544,6 +709,7 @@ class WikipediaRepository {
         } else null
 
         return ParsedInfobox(
+            currentClubRaw = currentClubRaw,
             currentClub = parsedCurrentClub,
             clubNumber = clubNumberRaw?.let(::cleanWikiValue)?.takeIf { it.isNotBlank() },
             birthDate = birthInfo?.formatted,
@@ -552,6 +718,8 @@ class WikipediaRepository {
             position = positionRaw?.let(::cleanWikiValue)?.takeIf { it.isNotBlank() },
             height = heightRaw?.let(::cleanWikiValue)?.takeIf { it.isNotBlank() },
             nationalTeams = nationalTeams,
+            managerClubs = managerClubs,
+            hasOngoingPlayingSpell = hasOngoingPlayingSpell,
             clubs = clubs
         )
     }
@@ -615,5 +783,36 @@ class WikipediaRepository {
             .replace("&nbsp;", " ")
             .replace(Regex("\\s+"), " ")
             .trim()
+    }
+
+    private companion object {
+        val NON_PLAYING_ROLE_KEYWORDS = listOf(
+            "assistant manager",
+            "head coach",
+            "assistant coach",
+            "goalkeeping coach",
+            "youth coach",
+            "first-team coach",
+            "coach)",
+            "(coach",
+            "manager)",
+            "(manager",
+            "caretaker",
+            "interim",
+            "sporting director",
+            "technical director",
+            "director of football",
+            "club director",
+            "(director",
+            "president",
+            "owner",
+            "ambassador",
+            "scout",
+            "analyst",
+            "executive",
+            "pundit",
+            "advisor",
+            "commentator"
+        )
     }
 }

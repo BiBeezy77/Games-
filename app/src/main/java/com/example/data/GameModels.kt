@@ -63,7 +63,8 @@ data class MysteryPlayer(
     val imageUrls: List<String> = emptyList(),
     val wikiUrl: String? = null,
     val wikiFactCard: String = "",
-    val isWikiVerified: Boolean = false
+    val isWikiVerified: Boolean = false,
+    val verifiedSourceLabel: String = ""
 )
 
 @Immutable
@@ -96,7 +97,10 @@ data class WikiPlayerProfile(
     val currentClub: String?,
     val position: String?,
     val era: String?,
-    val verifiedClubs: List<ClubStep>
+    val verifiedClubs: List<ClubStep>,
+    val sourceLabel: String = "",
+    val isRetired: Boolean = false,
+    val lastClub: String? = null
 )
 
 @Immutable

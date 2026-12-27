@@ -146,9 +146,12 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
                 val basePlayer = aiRepository.pickMysteryPlayer(diff, recentPlayers)
                 rememberPlayer(basePlayer.fullName)
 
-                // Await live Wikipedia + TheSportsDB profile (capped at 8s) so Question #1 is up-to-date
-                val wiki = withTimeoutOrNull(8_000L) {
-                    wikiRepository.fetchPlayerProfile(basePlayer.fullName)
+                // Await live Transfermarkt + Wikipedia + TheSportsDB profile so Question #1 is up-to-date
+                val wiki = withTimeoutOrNull(9_000L) {
+                    wikiRepository.fetchPlayerProfile(
+                        playerName = basePlayer.fullName,
+                        preferredNationality = basePlayer.nationality
+                    )
                 }
 
                 val enrichedPlayer = if (wiki != null) {
@@ -166,7 +169,8 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
                         imageUrls = wiki.imageUrls,
                         wikiUrl = wiki.pageUrl.takeIf { it.isNotBlank() },
                         wikiFactCard = wiki.infoboxFactCard,
-                        isWikiVerified = wiki.infoboxFactCard.isNotBlank()
+                        isWikiVerified = wiki.infoboxFactCard.isNotBlank(),
+                        verifiedSourceLabel = wiki.sourceLabel
                     )
                 } else {
                     basePlayer
@@ -289,11 +293,14 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
 
         viewModelScope.launch {
             try {
-                // Guarantee live Wikipedia + TheSportsDB reference before answering if startup missed
+                // Guarantee live Transfermarkt + Wikipedia + TheSportsDB reference before answering if startup missed
                 var latestPlayer = _fifteenState.value.player ?: player
                 if (!latestPlayer.isWikiVerified) {
-                    val liveProfile = withTimeoutOrNull(4_500L) {
-                        wikiRepository.fetchPlayerProfile(latestPlayer.fullName)
+                    val liveProfile = withTimeoutOrNull(6_000L) {
+                        wikiRepository.fetchPlayerProfile(
+                            playerName = latestPlayer.fullName,
+                            preferredNationality = latestPlayer.nationality
+                        )
                     }
                     if (liveProfile != null) {
                         latestPlayer = latestPlayer.copy(
@@ -306,7 +313,8 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
                             imageUrls = liveProfile.imageUrls.ifEmpty { latestPlayer.imageUrls },
                             wikiUrl = liveProfile.pageUrl.takeIf { it.isNotBlank() } ?: latestPlayer.wikiUrl,
                             wikiFactCard = liveProfile.infoboxFactCard,
-                            isWikiVerified = liveProfile.infoboxFactCard.isNotBlank()
+                            isWikiVerified = liveProfile.infoboxFactCard.isNotBlank(),
+                            verifiedSourceLabel = liveProfile.sourceLabel.ifBlank { latestPlayer.verifiedSourceLabel }
                         )
                         _fifteenState.update { current ->
                             if (current.player?.fullName != latestPlayer.fullName) current
@@ -449,16 +457,20 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
                 val rawChallenge = aiRepository.generateCareerChallenge(diff, recentPlayers)
                 rememberPlayer(rawChallenge.player.fullName)
 
-                // Fetch live Wikipedia + TheSportsDB profile to verify latest club history & portraits
-                val wiki = withTimeoutOrNull(8_000L) {
-                    wikiRepository.fetchPlayerProfile(rawChallenge.player.fullName)
+                // Fetch live Transfermarkt (+ transfers) + Wikipedia + TheSportsDB profile
+                val wiki = withTimeoutOrNull(11_000L) {
+                    wikiRepository.fetchPlayerProfile(
+                        playerName = rawChallenge.player.fullName,
+                        preferredNationality = rawChallenge.player.nationality,
+                        includeTransfers = true
+                    )
                 }
                 if (wiki != null && wiki.imageUrls.isNotEmpty()) {
                     PlayerImagePreloader.preload(appContext, wiki.imageUrls)
                 }
 
-                // Prefer Wikipedia's live senior club infobox when it parses cleanly (>= 3 stops)
-                val mergedClubs: List<ClubStep> = if (wiki != null && wiki.verifiedClubs.size >= 3) {
+                // Prefer live Transfermarkt/Wikipedia senior club history when it parses cleanly (>= 2 stops)
+                val mergedClubs: List<ClubStep> = if (wiki != null && wiki.verifiedClubs.size >= 2) {
                     val countryByClub = rawChallenge.clubs.associateBy(
                         keySelector = { FuzzyPlayerMatcher.normalize(it.clubName) },
                         valueTransform = { it.country }
@@ -469,10 +481,10 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
                                 FuzzyPlayerMatcher.normalize(step.clubName).contains(it.key) ||
                                     it.key.contains(FuzzyPlayerMatcher.normalize(step.clubName))
                             }?.value.orEmpty()
-                        step.copy(order = idx + 1, country = matchedCountry.ifBlank { step.country })
+                        step.copy(order = idx + 1, country = step.country.ifBlank { matchedCountry })
                     }
                 } else {
-                    val liveCurrent = wiki?.currentClub
+                    val liveCurrent = wiki?.currentClub?.takeIf { wiki.isRetired == false }
                     if (!liveCurrent.isNullOrBlank()) {
                         val normCurrent = FuzzyPlayerMatcher.normalize(liveCurrent)
                         val alreadyLast = rawChallenge.clubs.lastOrNull()?.let {
@@ -501,7 +513,8 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
                     imageUrls = wiki?.imageUrls.orEmpty(),
                     wikiUrl = wiki?.pageUrl?.takeIf { it.isNotBlank() },
                     wikiFactCard = wiki?.infoboxFactCard.orEmpty(),
-                    isWikiVerified = wiki?.infoboxFactCard?.isNotBlank() == true
+                    isWikiVerified = wiki?.infoboxFactCard?.isNotBlank() == true,
+                    verifiedSourceLabel = wiki?.sourceLabel.orEmpty()
                 )
 
                 val finalChallenge = rawChallenge.copy(

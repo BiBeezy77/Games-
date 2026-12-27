@@ -3,7 +3,11 @@ package com.example.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -48,7 +52,9 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.QuestionAnswer
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SportsSoccer
@@ -67,6 +73,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -138,11 +145,34 @@ fun FifteenQuestionsScreen(
     val haptics = LocalHapticFeedback.current
     val listState = rememberLazyListState()
 
+    val isInGuess = state.inGuessMode
     val voiceController = rememberVoiceInputController(
         isListening = state.isVoiceListening,
         onListeningChanged = onVoiceListeningChanged,
         onResult = { transcript ->
-            onGuessInputChange(transcript)
+            if (isInGuess) {
+                onGuessInputChange(transcript)
+            } else {
+                val formatted = if (transcript.endsWith("?")) transcript else "$transcript?"
+                onQuestionInputChange(formatted)
+            }
+        },
+        onPartialResult = { partial ->
+            if (isInGuess) {
+                onGuessInputChange(partial)
+            } else {
+                onQuestionInputChange(partial)
+            }
+        },
+        listeningPrompt = if (isInGuess) {
+            "Listening… say the player's name out loud"
+        } else {
+            "Listening… ask a Yes / No question"
+        },
+        emptyPrompt = if (isInGuess) {
+            "Didn't catch a name. Tap the mic and try again."
+        } else {
+            "Didn't catch a question. Tap the mic and try again."
         },
         onStatusMessage = onVoiceStatusChanged
     )
@@ -398,12 +428,20 @@ fun FifteenQuestionsScreen(
                                     AskQuestionDock(
                                         questionInput = state.questionInput,
                                         isAsking = state.isAsking,
+                                        isListening = state.isVoiceListening,
+                                        voiceStatus = state.voiceStatusMessage,
                                         onInputChange = onQuestionInputChange,
+                                        onToggleMic = voiceController.startOrStop,
                                         onAsk = { text ->
+                                            voiceController.stop()
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             onAskQuestion(text)
                                         },
-                                        onOpenGuess = { onToggleManualGuess(true) }
+                                        onOpenGuess = {
+                                            voiceController.stop()
+                                            onVoiceStatusChanged(null)
+                                            onToggleManualGuess(true)
+                                        }
                                     )
                                 }
                             }
@@ -583,10 +621,33 @@ private fun ThinkingPill(text: String) {
 private fun AskQuestionDock(
     questionInput: String,
     isAsking: Boolean,
+    isListening: Boolean,
+    voiceStatus: String?,
     onInputChange: (String) -> Unit,
+    onToggleMic: () -> Unit,
     onAsk: (String?) -> Unit,
     onOpenGuess: () -> Unit
 ) {
+    val pulseTransition = rememberInfiniteTransition(label = "ask_mic_pulse")
+    val pulseScale = pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.24f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 700),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "ask_mic_scale"
+    )
+    val pulseAlpha = pulseTransition.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 0.1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 700),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "ask_mic_alpha"
+    )
+
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // Quick-ask starter chips
         LazyRow(
@@ -619,7 +680,7 @@ private fun AskQuestionDock(
 
         GlassStadiumCard(
             modifier = Modifier.fillMaxWidth(),
-            borderColor = StadiumBorder.copy(alpha = 0.85f),
+            borderColor = if (isListening) MatchRed.copy(alpha = 0.8f) else StadiumBorder.copy(alpha = 0.85f),
             backgroundAlpha = 0.90f
         ) {
             Column(
@@ -628,6 +689,39 @@ private fun AskQuestionDock(
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                AnimatedVisibility(visible = isListening || !voiceStatus.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (isListening) MatchRed.copy(alpha = 0.18f)
+                                else FloodlightCyan.copy(alpha = 0.12f)
+                            )
+                            .border(
+                                1.dp,
+                                if (isListening) MatchRed.copy(alpha = 0.55f)
+                                else FloodlightCyan.copy(alpha = 0.35f),
+                                RoundedCornerShape(10.dp)
+                            )
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isListening) Icons.Rounded.GraphicEq else Icons.Rounded.Mic,
+                            contentDescription = null,
+                            tint = if (isListening) MatchRed else FloodlightCyan,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = voiceStatus ?: "Listening… ask a Yes / No question",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isListening) CrispWhite else FloodlightCyan
+                        )
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -640,7 +734,8 @@ private fun AskQuestionDock(
                             Text(
                                 text = stringResource(id = R.string.ask_placeholder),
                                 color = DimSlate,
-                                style = MaterialTheme.typography.bodyMedium
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1
                             )
                         },
                         singleLine = true,
@@ -649,8 +744,8 @@ private fun AskQuestionDock(
                         keyboardActions = KeyboardActions(onSend = { onAsk(null) }),
                         shape = RoundedCornerShape(16.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = PitchLime,
-                            unfocusedBorderColor = StadiumBorder,
+                            focusedBorderColor = if (isListening) MatchRed else PitchLime,
+                            unfocusedBorderColor = if (isListening) MatchRed.copy(alpha = 0.8f) else StadiumBorder,
                             focusedTextColor = CrispWhite,
                             unfocusedTextColor = CrispWhite,
                             cursorColor = PitchLime,
@@ -661,6 +756,48 @@ private fun AskQuestionDock(
                             .weight(1f)
                             .testTag("question_input")
                     )
+
+                    // Compact Pulsing Voice Mic Button for speaking questions
+                    Box(
+                        modifier = Modifier.size(52.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isListening) {
+                            Box(
+                                modifier = Modifier
+                                    .size(52.dp)
+                                    .graphicsLayer {
+                                        scaleX = pulseScale.value
+                                        scaleY = pulseScale.value
+                                        alpha = pulseAlpha.value
+                                    }
+                                    .clip(CircleShape)
+                                    .background(MatchRed)
+                            )
+                        }
+                        Surface(
+                            onClick = onToggleMic,
+                            enabled = !isAsking,
+                            shape = CircleShape,
+                            color = if (isListening) MatchRed else StadiumSurfaceHigh,
+                            border = BorderStroke(
+                                width = 1.5.dp,
+                                color = if (isListening) CrispWhite else FloodlightCyan.copy(alpha = 0.85f)
+                            ),
+                            modifier = Modifier
+                                .size(52.dp)
+                                .testTag("ask_voice_mic_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (isListening) Icons.Rounded.GraphicEq else Icons.Rounded.Mic,
+                                    contentDescription = if (isListening) "Stop listening" else "Speak question",
+                                    tint = if (isListening) CrispWhite else FloodlightCyan,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                    }
 
                     Surface(
                         onClick = { onAsk(null) },

@@ -39,12 +39,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MonetizationOn
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -109,13 +112,17 @@ import com.example.ui.theme.TurfYes
 fun HomeScreen(
     selectedDifficulty: Difficulty,
     stats: PlayerStats,
+    recentPlayersCount: Int = 0,
     isMuted: Boolean,
     onToggleMute: () -> Unit,
+    onRefreshPlayerPool: () -> Unit = {},
     onSelectDifficulty: (Difficulty) -> Unit,
     onStartMode: (GameMode) -> Unit,
     onPlayTap: () -> Unit
 ) {
     var showRules by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
+    var poolRefreshedBanner by remember { mutableStateOf(false) }
     var contentVisible by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
@@ -143,25 +150,52 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        shape = CutCornerShape(topStart = 8.dp, bottomEnd = 8.dp, topEnd = 2.dp, bottomStart = 2.dp),
-                        color = ArcadeNavy.copy(alpha = 0.88f),
-                        border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.65f)),
-                        shadowElevation = 6.dp
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        IconButton(
-                            onClick = onToggleMute,
-                            modifier = Modifier.testTag("sound_toggle_button")
+                        Surface(
+                            shape = CutCornerShape(topStart = 8.dp, bottomEnd = 8.dp, topEnd = 2.dp, bottomStart = 2.dp),
+                            color = ArcadeNavy.copy(alpha = 0.88f),
+                            border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.65f)),
+                            shadowElevation = 6.dp
                         ) {
-                            Icon(
-                                imageVector = if (isMuted) {
-                                    Icons.AutoMirrored.Rounded.VolumeOff
-                                } else {
-                                    Icons.AutoMirrored.Rounded.VolumeUp
+                            IconButton(
+                                onClick = onToggleMute,
+                                modifier = Modifier.testTag("sound_toggle_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (isMuted) {
+                                        Icons.AutoMirrored.Rounded.VolumeOff
+                                    } else {
+                                        Icons.AutoMirrored.Rounded.VolumeUp
+                                    },
+                                    contentDescription = if (isMuted) "Unmute sounds" else "Mute sounds",
+                                    tint = if (isMuted) MistGray else PitchLime
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = CutCornerShape(topStart = 8.dp, bottomEnd = 8.dp, topEnd = 2.dp, bottomStart = 2.dp),
+                            color = ArcadeNavy.copy(alpha = 0.88f),
+                            border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.65f)),
+                            shadowElevation = 6.dp
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    onPlayTap()
+                                    poolRefreshedBanner = false
+                                    showSettings = true
                                 },
-                                contentDescription = if (isMuted) "Unmute sounds" else "Mute sounds",
-                                tint = if (isMuted) MistGray else PitchLime
-                            )
+                                modifier = Modifier.testTag("settings_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = "Settings",
+                                    tint = FloodlightCyan
+                                )
+                            }
                         }
                     }
 
@@ -330,6 +364,167 @@ fun HomeScreen(
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
+            }
+        }
+    }
+
+    if (showSettings) {
+        ModalBottomSheet(
+            onDismissRequest = { showSettings = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = StadiumDeep,
+            contentColor = CrispWhite,
+            dragHandle = null
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(
+                    text = "SETTINGS",
+                    style = MaterialTheme.typography.headlineLarge.copy(fontStyle = FontStyle.Italic),
+                    color = FloodlightCyan
+                )
+
+                // Player Pool Refresh Card
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(StadiumSurface.copy(alpha = 0.88f))
+                        .border(1.5.dp, FloodlightCyan.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            tint = PitchLime,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Refresh Player Pool",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = CrispWhite
+                            )
+                            Text(
+                                text = if (recentPlayersCount > 0) {
+                                    "$recentPlayersCount recently played ${if (recentPlayersCount == 1) "player is" else "players are"} currently skipped."
+                                } else {
+                                    "Pool is fresh — any player can appear randomly."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MistGray
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Clears seen-player history and cached player profiles so previously played stars can appear again. Your points, wins, and streak stay safe.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MistGray.copy(alpha = 0.9f)
+                    )
+
+                    AnimatedVisibility(visible = poolRefreshedBanner) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(PitchLime.copy(alpha = 0.16f))
+                                .border(1.dp, PitchLime.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = PitchLime,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Player pool refreshed! All players can appear again.",
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = PitchLime
+                            )
+                        }
+                    }
+
+                    BouncyPrimaryButton(
+                        text = "REFRESH PLAYER DATA",
+                        onClick = {
+                            onRefreshPlayerPool()
+                            poolRefreshedBanner = true
+                        },
+                        icon = Icons.Rounded.Refresh,
+                        containerColor = PitchLime,
+                        contentColor = StadiumVoid,
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "refresh_player_pool_button"
+                    )
+                }
+
+                // Sound toggle row inside Settings
+                Surface(
+                    onClick = onToggleMute,
+                    shape = RoundedCornerShape(16.dp),
+                    color = StadiumSurface.copy(alpha = 0.85f),
+                    border = BorderStroke(1.dp, StadiumBorder.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isMuted) {
+                                    Icons.AutoMirrored.Rounded.VolumeOff
+                                } else {
+                                    Icons.AutoMirrored.Rounded.VolumeUp
+                                },
+                                contentDescription = null,
+                                tint = if (isMuted) MistGray else TrophyGold
+                            )
+                            Text(
+                                text = "Sound Effects",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = CrispWhite
+                            )
+                        }
+                        Text(
+                            text = if (isMuted) "OFF" else "ON",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (isMuted) MistGray else PitchLime
+                        )
+                    }
+                }
+
+                BouncyPrimaryButton(
+                    text = "DONE",
+                    onClick = {
+                        onPlayTap()
+                        showSettings = false
+                    },
+                    containerColor = FloodlightCyan,
+                    contentColor = StadiumVoid,
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "close_settings_button"
+                )
             }
         }
     }

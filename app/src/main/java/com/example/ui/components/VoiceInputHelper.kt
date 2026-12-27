@@ -28,13 +28,19 @@ fun rememberVoiceInputController(
     isListening: Boolean,
     onListeningChanged: (Boolean) -> Unit,
     onResult: (String) -> Unit,
-    onStatusMessage: (String?) -> Unit
+    onStatusMessage: (String?) -> Unit,
+    listeningPrompt: String = "Listening… say the player's name out loud",
+    emptyPrompt: String = "Didn't catch that. Tap the mic and try again.",
+    onPartialResult: ((String) -> Unit)? = null
 ): VoiceInputController {
     val context = LocalContext.current
     val currentListening by rememberUpdatedState(isListening)
     val currentOnListeningChanged by rememberUpdatedState(onListeningChanged)
     val currentOnResult by rememberUpdatedState(onResult)
+    val currentOnPartialResult by rememberUpdatedState(onPartialResult)
     val currentOnStatus by rememberUpdatedState(onStatusMessage)
+    val currentListeningPrompt by rememberUpdatedState(listeningPrompt)
+    val currentEmptyPrompt by rememberUpdatedState(emptyPrompt)
 
     val speechRecognizer = remember(context) {
         if (SpeechRecognizer.isRecognitionAvailable(context)) {
@@ -48,7 +54,7 @@ fun rememberVoiceInputController(
         {
             if (speechRecognizer == null) {
                 currentOnListeningChanged(false)
-                currentOnStatus("Voice input is unavailable on this device. Please type the name.")
+                currentOnStatus("Voice input is unavailable on this device. Please type instead.")
             } else {
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(
@@ -59,9 +65,16 @@ fun rememberVoiceInputController(
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
                 }
-                currentOnStatus("Listening… say the player's name out loud")
+                // Cancel any lingering session so back-to-back taps never hit ERROR_RECOGNIZER_BUSY
+                runCatching { speechRecognizer.cancel() }
+                currentOnStatus(currentListeningPrompt)
                 currentOnListeningChanged(true)
-                speechRecognizer.startListening(intent)
+                try {
+                    speechRecognizer.startListening(intent)
+                } catch (_: Exception) {
+                    currentOnListeningChanged(false)
+                    currentOnStatus("Could not start microphone. Please try again or type instead.")
+                }
             }
         }
     }
@@ -70,7 +83,7 @@ fun rememberVoiceInputController(
         speechRecognizer?.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 currentOnListeningChanged(true)
-                currentOnStatus("Listening… say the player's name out loud")
+                currentOnStatus(currentListeningPrompt)
             }
 
             override fun onBeginningOfSpeech() = Unit
@@ -85,11 +98,13 @@ fun rememberVoiceInputController(
                 currentOnListeningChanged(false)
                 val msg = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Didn't catch that. Tap the mic and try again."
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> currentEmptyPrompt
                     SpeechRecognizer.ERROR_AUDIO -> "Audio recording error. Try typing instead."
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required for voice guessing."
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required for voice input."
                     SpeechRecognizer.ERROR_NETWORK,
                     SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network needed for speech recognition."
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Mic was busy — tap once more to speak."
+                    SpeechRecognizer.ERROR_CLIENT -> null
                     else -> "Voice input stopped. Tap mic to retry or type below."
                 }
                 currentOnStatus(msg)
@@ -103,7 +118,7 @@ fun rememberVoiceInputController(
                     currentOnStatus("Heard: \"$best\"")
                     currentOnResult(best)
                 } else {
-                    currentOnStatus("Didn't catch a name. Try again!")
+                    currentOnStatus(currentEmptyPrompt)
                 }
             }
 
@@ -114,6 +129,7 @@ fun rememberVoiceInputController(
                     ?.trim()
                 if (!partial.isNullOrBlank()) {
                     currentOnStatus("Hearing: \"$partial\"…")
+                    currentOnPartialResult?.invoke(partial)
                 }
             }
 
@@ -133,7 +149,7 @@ fun rememberVoiceInputController(
             startRecognition()
         } else {
             currentOnListeningChanged(false)
-            currentOnStatus("Microphone permission denied. You can still type the player's name.")
+            currentOnStatus("Microphone permission denied. You can still type instead.")
         }
     }
 

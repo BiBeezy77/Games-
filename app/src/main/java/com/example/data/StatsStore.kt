@@ -49,6 +49,12 @@ class StatsStore(context: Context) {
         return updated
     }
 
+    fun clearRecentPlayers() {
+        prefs.edit()
+            .remove(KEY_RECENT_PLAYERS)
+            .apply()
+    }
+
     private fun save(stats: PlayerStats) {
         prefs.edit()
             .putInt(KEY_STREAK, stats.streak)

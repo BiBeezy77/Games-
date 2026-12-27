@@ -32,6 +32,10 @@ class WikipediaRepository {
     private val client = PitchNetwork.apiClient
     private val profileCache = ConcurrentHashMap<String, WikiPlayerProfile>()
 
+    fun clearCache() {
+        profileCache.clear()
+    }
+
     suspend fun fetchPlayerProfile(playerName: String): WikiPlayerProfile? =
         withContext(Dispatchers.IO) {
             val cacheKey = FuzzyPlayerMatcher.normalize(playerName)

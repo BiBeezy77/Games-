@@ -120,6 +120,9 @@ fun CareerPathScreen(
         onResult = { transcript ->
             onGuessInputChange(transcript)
         },
+        onPartialResult = { partial ->
+            onGuessInputChange(partial)
+        },
         onStatusMessage = onVoiceStatusChanged
     )
 

@@ -45,6 +45,9 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
     private val recentPlayers = LinkedHashSet<String>(statsStore.loadRecentPlayers())
     private val yesNoCache = mutableMapOf<String, YesNoAnswer>()
 
+    private val _recentPlayersCount = MutableStateFlow(recentPlayers.size)
+    val recentPlayersCount: StateFlow<Int> = _recentPlayersCount.asStateFlow()
+
     private val _isMuted = MutableStateFlow(soundManager.isMuted)
     val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
 
@@ -69,6 +72,15 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
 
     fun playTapSound() {
         soundManager.play(GameSound.TAP)
+    }
+
+    fun refreshPlayerPool() {
+        soundManager.play(GameSound.TOGGLE)
+        statsStore.clearRecentPlayers()
+        recentPlayers.clear()
+        yesNoCache.clear()
+        wikiRepository.clearCache()
+        _recentPlayersCount.value = 0
     }
 
     fun selectDifficulty(difficulty: Difficulty) {
@@ -246,6 +258,7 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
                 val reachedLimit = updatedList.count { !it.isPending } >= current.maxQuestions
                 current.copy(
                     questionInput = "",
+                    voiceStatusMessage = null,
                     questions = updatedList,
                     isAsking = false,
                     isGuessPhaseLocked = reachedLimit,
@@ -262,6 +275,7 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
         _fifteenState.update {
             it.copy(
                 questionInput = "",
+                voiceStatusMessage = null,
                 questions = it.questions + QuestionEntry(
                     number = nextNumber,
                     question = question,
@@ -831,6 +845,7 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
         val persisted = statsStore.recordRecentPlayer(name)
         recentPlayers.clear()
         recentPlayers.addAll(persisted)
+        _recentPlayersCount.value = recentPlayers.size
     }
 
     private fun friendlyError(e: Exception, fallback: String): String {

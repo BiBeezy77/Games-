@@ -42,6 +42,7 @@ class MainActivity : ComponentActivity() {
                 val currentScreen by viewModel.currentScreen.collectAsStateWithLifecycle()
                 val selectedDifficulty by viewModel.selectedDifficulty.collectAsStateWithLifecycle()
                 val stats by viewModel.stats.collectAsStateWithLifecycle()
+                val recentPlayersCount by viewModel.recentPlayersCount.collectAsStateWithLifecycle()
                 val isMuted by viewModel.isMuted.collectAsStateWithLifecycle()
                 val fifteenState by viewModel.fifteenState.collectAsStateWithLifecycle()
                 val careerState by viewModel.careerState.collectAsStateWithLifecycle()
@@ -58,8 +59,10 @@ class MainActivity : ComponentActivity() {
                         ScreenRoute.HOME -> HomeScreen(
                             selectedDifficulty = selectedDifficulty,
                             stats = stats,
+                            recentPlayersCount = recentPlayersCount,
                             isMuted = isMuted,
                             onToggleMute = viewModel::toggleMute,
+                            onRefreshPlayerPool = viewModel::refreshPlayerPool,
                             onSelectDifficulty = viewModel::selectDifficulty,
                             onStartMode = viewModel::startMode,
                             onPlayTap = viewModel::playTapSound

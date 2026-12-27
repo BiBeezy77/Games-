@@ -250,19 +250,31 @@ class FootballAiRepository {
         difficulty: Difficulty,
         excludedNames: Set<String>
     ): MysteryPlayer {
+        val forcedRookie = if (difficulty == Difficulty.ROOKIE) {
+            pickRookiePlayerFromPool(excludedNames)
+        } else null
+
         val avoidClause = if (excludedNames.isNotEmpty()) {
             "Do NOT choose any of these recently played players: ${excludedNames.joinToString(", ")}."
         } else {
             "Pick an exciting, iconic choice."
         }
-        val prompt = buildString {
-            appendLine("Current date: ${currentDateLabel()}.")
-            appendLine("Select ONE real association football (soccer) player with a standard English Wikipedia page for a 15-question Yes/No guessing game.")
-            appendLine("Difficulty: ${difficulty.label} — ${difficultyGuide(difficulty)}")
-            appendLine(buildRandomDrawDirective(difficulty))
-            appendLine("Entropy token: ${System.nanoTime()}-${(100000..999999).random()}")
-            appendLine(avoidClause)
-            appendLine("Use their exact current club/retired status as of ${currentDateLabel()}.")
+        val prompt = if (forcedRookie != null) {
+            buildString {
+                appendLine("Current date: ${currentDateLabel()}.")
+                appendLine("Return the exact player profile JSON for THIS football player: $forcedRookie.")
+                appendLine("Set fullName to \"$forcedRookie\" (standard English Wikipedia title), include common aliases/nicknames, nationality, position, current or notable club, era, and a short fun fact that does NOT rely on outdated club rumors.")
+            }
+        } else {
+            buildString {
+                appendLine("Current date: ${currentDateLabel()}.")
+                appendLine("Select ONE real association football (soccer) player with a standard English Wikipedia page for a 15-question Yes/No guessing game.")
+                appendLine("Difficulty: ${difficulty.label} — ${difficultyGuide(difficulty)}")
+                appendLine(buildRandomDrawDirective(difficulty))
+                appendLine("Entropy token: ${System.nanoTime()}-${(100000..999999).random()}")
+                appendLine(avoidClause)
+                appendLine("Use their exact current club/retired status as of ${currentDateLabel()}.")
+            }
         }
 
         val rawJson = streamJsonWithFallback(playerPrimary, playerFallback, prompt)
@@ -318,20 +330,33 @@ class FootballAiRepository {
         difficulty: Difficulty,
         excludedNames: Set<String>
     ): CareerChallenge {
+        val forcedRookie = if (difficulty == Difficulty.ROOKIE) {
+            pickRookiePlayerFromPool(excludedNames)
+        } else null
+
         val avoidClause = if (excludedNames.isNotEmpty()) {
             "Do NOT choose any of these recently played players: ${excludedNames.joinToString(", ")}."
         } else {
             "Choose a player with a super fun, recognizable transfer journey."
         }
-        val prompt = buildString {
-            appendLine("Current date: ${currentDateLabel()}.")
-            appendLine("Generate ONE real association football (soccer) player's up-to-date senior club career path for 'Guess the Player from Career Path'.")
-            appendLine("Difficulty: ${difficulty.label} — ${difficultyGuide(difficulty)}")
-            appendLine(buildRandomDrawDirective(difficulty))
-            appendLine("Entropy token: ${System.nanoTime()}-${(100000..999999).random()}")
-            appendLine(avoidClause)
-            appendLine("Include latest transfers up to ${currentDateLabel()}. List 4 to 8 chronological senior clubs, oldest to newest.")
-            appendLine("Do NOT reveal the player's name in trophyHint or funFact.")
+        val prompt = if (forcedRookie != null) {
+            buildString {
+                appendLine("Current date: ${currentDateLabel()}.")
+                appendLine("Generate the accurate up-to-date senior club career path JSON for THIS football player: $forcedRookie.")
+                appendLine("Set fullName to \"$forcedRookie\". Include latest transfers up to ${currentDateLabel()}. List 4 to 8 chronological senior clubs, oldest to newest.")
+                appendLine("Do NOT reveal the player's name in trophyHint or funFact.")
+            }
+        } else {
+            buildString {
+                appendLine("Current date: ${currentDateLabel()}.")
+                appendLine("Generate ONE real association football (soccer) player's up-to-date senior club career path for 'Guess the Player from Career Path'.")
+                appendLine("Difficulty: ${difficulty.label} — ${difficultyGuide(difficulty)}")
+                appendLine(buildRandomDrawDirective(difficulty))
+                appendLine("Entropy token: ${System.nanoTime()}-${(100000..999999).random()}")
+                appendLine(avoidClause)
+                appendLine("Include latest transfers up to ${currentDateLabel()}. List 4 to 8 chronological senior clubs, oldest to newest.")
+                appendLine("Do NOT reveal the player's name in trophyHint or funFact.")
+            }
         }
 
         val rawJson = streamJsonWithFallback(careerPrimary, careerFallback, prompt)
@@ -395,19 +420,27 @@ class FootballAiRepository {
         )
     }
 
+    private fun pickRookiePlayerFromPool(excludedNames: Set<String>): String {
+        val normalizedExcluded = excludedNames.mapTo(HashSet()) { FuzzyPlayerMatcher.normalize(it) }
+        val available = ROOKIE_HOUSEHOLD_POOL.filter { candidate ->
+            FuzzyPlayerMatcher.normalize(candidate) !in normalizedExcluded
+        }
+        val source = available.ifEmpty { ROOKIE_HOUSEHOLD_POOL }
+        return source[kotlin.random.Random.nextInt(source.size)]
+    }
+
     private fun difficultyGuide(difficulty: Difficulty): String = when (difficulty) {
-        Difficulty.ROOKIE -> "Well-known international stars, popular Premier League/La Liga/Serie A/Bundesliga/Ligue 1 names, World Cup regulars, and famous retired icons from a wide roster of 150+ recognizable players across ALL positions — NOT just the top 5 most famous players."
+        Difficulty.ROOKIE -> "Very famous household football superstars that casual fans know instantly."
         Difficulty.PRO -> "Top-5 European league starters, Champions League regulars, or notable retired greats. Avoid the top 15 most obvious global superstars."
         Difficulty.LEGEND -> "Cult heroes, tricky 1990s–2010s icons, underrated internationals, or globe-trotting journeymen."
     }
 
     /**
      * Generates concrete random draw constraints (region, position, era, and surname letter band)
-     * so the LLM samples uniformly across the football world instead of repeating the same few stars.
+     * so PRO and LEGEND sample uniformly across the football world instead of repeating a few names.
      */
     private fun buildRandomDrawDirective(difficulty: Difficulty): String {
         val rng = java.util.Random()
-        // 10% wildcard round where any iconic superstar can still appear unexpectedly
         if (rng.nextInt(10) == 0) {
             return "RANDOM DRAW MODE: Open global wildcard! Pick someone surprising and fun across any nation, position, or era."
         }
@@ -443,7 +476,6 @@ class FootballAiRepository {
         val chosenEra = eras[rng.nextInt(eras.size)]
         val chosenBand = letterBands[rng.nextInt(letterBands.size)]
 
-        // Use 2 compatible random axes per draw so the pool always stays large and valid
         val pairMode = rng.nextInt(3)
         val constraintsText = when (pairMode) {
             0 -> "Region: $chosenRegion | Position: $chosenPosition"
@@ -451,19 +483,123 @@ class FootballAiRepository {
             else -> "Region: $chosenRegion | Era: $chosenEra"
         }
 
-        val antiCliche = if (difficulty == Difficulty.ROOKIE) {
-            "Do NOT default to Lionel Messi, Cristiano Ronaldo, Kylian Mbappé, Erling Haaland, Neymar, or Vinícius Júnior on this round — pick another exciting, well-known player matching the draw."
-        } else {
-            "Avoid the most obvious predictable names for this slot and pick an interesting, accurate choice."
-        }
-
         return buildString {
             appendLine("RANDOM DRAW SLOT (follow closely while keeping the player real & matching difficulty): $constraintsText.")
-            append(antiCliche)
+            append("Avoid the most obvious predictable names for this slot and pick an interesting, accurate choice.")
         }
     }
 
     private companion object {
+        /**
+         * Easy, universally recognizable household names for ROOKIE mode.
+         * Kotlin samples uniformly from the unplayed subset so every round is both
+         * genuinely random and very approachable for casual football fans.
+         */
+        val ROOKIE_HOUSEHOLD_POOL = listOf(
+            // Current Global Superstars
+            "Lionel Messi",
+            "Cristiano Ronaldo",
+            "Kylian Mbappé",
+            "Erling Haaland",
+            "Jude Bellingham",
+            "Lamine Yamal",
+            "Vinícius Júnior",
+            "Mohamed Salah",
+            "Harry Kane",
+            "Kevin De Bruyne",
+            "Bukayo Saka",
+            "Cole Palmer",
+            "Phil Foden",
+            "Declan Rice",
+            "Martin Ødegaard",
+            "Pedri",
+            "Gavi",
+            "Robert Lewandowski",
+            "Luka Modrić",
+            "Son Heung-min",
+            "Neymar",
+            "Antoine Griezmann",
+            "Ousmane Dembélé",
+            "Rodrygo",
+            "Federico Valverde",
+            "Raphinha",
+            "Lautaro Martínez",
+            "Julián Álvarez",
+            "Victor Osimhen",
+            "Achraf Hakimi",
+            "Virgil van Dijk",
+            "Trent Alexander-Arnold",
+            "Bruno Fernandes",
+            "Bernardo Silva",
+            "Marcus Rashford",
+            "Jack Grealish",
+            "Alisson Becker",
+            "Thibaut Courtois",
+            "Gianluigi Donnarumma",
+            "Emiliano Martínez",
+            "Manuel Neuer",
+            "Marc-André ter Stegen",
+            "Jamal Musiala",
+            "Florian Wirtz",
+            "Antonio Rüdiger",
+            "William Saliba",
+            "Khvicha Kvaratskhelia",
+            "Christian Pulisic",
+            "Sadio Mané",
+            "Riyad Mahrez",
+            "N'Golo Kanté",
+            "Casemiro",
+            "João Cancelo",
+            "Rodri",
+            "Romelu Lukaku",
+            "Álvaro Morata",
+            "Paulo Dybala",
+            "Ángel Di María",
+            "Luis Suárez",
+            "Karim Benzema",
+            "Sergio Ramos",
+            "Paul Pogba",
+            "James Rodríguez",
+            // Iconic Modern & Classic Legends
+            "Ronaldinho",
+            "Zinedine Zidane",
+            "David Beckham",
+            "Thierry Henry",
+            "Wayne Rooney",
+            "Steven Gerrard",
+            "Frank Lampard",
+            "Didier Drogba",
+            "Zlatan Ibrahimović",
+            "Kaká",
+            "Ronaldo Nazário",
+            "Pelé",
+            "Diego Maradona",
+            "Andrea Pirlo",
+            "Xavi",
+            "Andrés Iniesta",
+            "Sergio Busquets",
+            "Toni Kroos",
+            "Gareth Bale",
+            "Eden Hazard",
+            "Sergio Agüero",
+            "Fernando Torres",
+            "Samuel Eto'o",
+            "Arjen Robben",
+            "Franck Ribéry",
+            "Iker Casillas",
+            "Gianluigi Buffon",
+            "Carles Puyol",
+            "Paolo Maldini",
+            "Roberto Carlos",
+            "Marcelo",
+            "Cafu",
+            "Mesut Özil",
+            "Cesc Fàbregas",
+            "Robin van Persie",
+            "Alexis Sánchez",
+            "Gianfranco Zola"
+        )
+
         const val PLAYER_PICKER_SYSTEM =
             "You are an up-to-date football trivia curator who loves variety. Never repeat the same handful of predictable superstars; sample freshly across all positions, nations, and eras while obeying the RANDOM DRAW SLOT."
         const val YES_NO_REFEREE_SYSTEM =

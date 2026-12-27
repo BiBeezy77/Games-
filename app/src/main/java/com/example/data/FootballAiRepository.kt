@@ -312,10 +312,11 @@ class FootballAiRepository {
             }
             appendLine("CRITICAL RULES:")
             appendLine("- For 'Does he currently play for X?' or 'Is he at X?', answer YES only if X matches 'CURRENT PLAYING CLUB RIGHT NOW'. If he is RETIRED, a FREE AGENT, or X is in 'FORMER CLUBS' or 'NON-PLAYING / COACHING ROLE', answer NO.")
-            appendLine("- Coaching, managing, or serving as assistant manager for a club does NOT count as playing for it.")
+            appendLine("- If he is currently ON LOAN from a parent club, his current playing club is the club he is loaned TO (not the parent club he is away from). If asked 'Does he belong to / is he contracted to PARENT CLUB?', answer YES.")
+            appendLine("- Coaching, managing, or directing a club does NOT count as playing for it.")
             appendLine("- For 'Is he currently on loan?', answer strictly from 'IS CURRENTLY ON LOAN?'. Past loans do NOT count as currently on loan.")
-            appendLine("- For 'Did he ever play for X?' / 'Has he played for X?', answer YES if X is in CURRENT PLAYING CLUB, LAST CLUB BEFORE RETIRING, or FORMER CLUBS.")
-            appendLine("- For age/status/retired questions, obey 'BORN' (Current Age) and 'PLAYING STATUS' strictly.")
+            appendLine("- For 'Did he ever play for X?' / 'Has he played for X?', answer YES if X is in CURRENT PLAYING CLUB, PARENT CLUB, LAST CLUB BEFORE RETIRING, MOST RECENT CLUB, or FORMER CLUBS.")
+            appendLine("- For age/status/retired/free-agent questions, obey 'BORN' (Current Age) and 'PLAYING STATUS' strictly. A FREE AGENT is NOT retired.")
             appendLine("USER QUESTION: \"$question\"")
             append("Reply strictly YES or NO.")
         }
@@ -604,7 +605,7 @@ class FootballAiRepository {
         const val PLAYER_PICKER_SYSTEM =
             "You are an up-to-date football trivia curator who loves variety. Never repeat the same handful of predictable superstars; sample freshly across all positions, nations, and eras while obeying the RANDOM DRAW SLOT."
         const val YES_NO_REFEREE_SYSTEM =
-            "You are an instant strict football referee. NEVER rely on stale training memory for a player's current club, loan status, age, or retirement. ALWAYS obey the AUTHORITATIVE LIVE DATA block (CURRENT PLAYING CLUB RIGHT NOW, PLAYING STATUS, NON-PLAYING / COACHING ROLE, LAST CLUB BEFORE RETIRING, IS CURRENTLY ON LOAN?, FORMER CLUBS, BORN). A retired player or coach does NOT currently play for any club. Return ONLY YES or NO."
+            "You are an instant strict football referee. NEVER rely on stale training memory for a player's current club, loan status, free-agent status, age, or retirement. ALWAYS obey the AUTHORITATIVE LIVE DATA block (CURRENT PLAYING CLUB RIGHT NOW, PARENT CLUB, PLAYING STATUS, NON-PLAYING / COACHING ROLE, LAST CLUB BEFORE RETIRING, MOST RECENT CLUB, IS CURRENTLY ON LOAN?, FORMER CLUBS, BORN). A retired player, free agent, or coach does NOT currently play for any club. A free agent is NOT retired. Return ONLY YES or NO."
         const val CAREER_GENERATOR_SYSTEM =
             "You are an up-to-date football historian who picks diverse, surprising players obeying the RANDOM DRAW SLOT. Output accurate chronological senior club histories including recent transfers."
         const val GUESS_JUDGE_SYSTEM =

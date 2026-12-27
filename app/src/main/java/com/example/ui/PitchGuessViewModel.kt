@@ -146,12 +146,20 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
                 val basePlayer = aiRepository.pickMysteryPlayer(diff, recentPlayers)
                 rememberPlayer(basePlayer.fullName)
 
-                // Await live Transfermarkt + Wikipedia + TheSportsDB profile so Question #1 is up-to-date
-                val wiki = withTimeoutOrNull(9_000L) {
+                // Await live Wikipedia + ESPN + Transfermarkt + TheSportsDB profile (with 1 fast retry)
+                var wiki = withTimeoutOrNull(9_000L) {
                     wikiRepository.fetchPlayerProfile(
                         playerName = basePlayer.fullName,
                         preferredNationality = basePlayer.nationality
                     )
+                }
+                if (wiki == null) {
+                    wiki = withTimeoutOrNull(6_000L) {
+                        wikiRepository.fetchPlayerProfile(
+                            playerName = basePlayer.fullName,
+                            preferredNationality = basePlayer.nationality
+                        )
+                    }
                 }
 
                 val enrichedPlayer = if (wiki != null) {
@@ -457,19 +465,29 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
                 val rawChallenge = aiRepository.generateCareerChallenge(diff, recentPlayers)
                 rememberPlayer(rawChallenge.player.fullName)
 
-                // Fetch live Transfermarkt (+ transfers) + Wikipedia + TheSportsDB profile
-                val wiki = withTimeoutOrNull(11_000L) {
+                // Fetch live Wikipedia + ESPN + Transfermarkt (+ transfers) + TheSportsDB profile (with 1 fast retry)
+                var wiki = withTimeoutOrNull(11_000L) {
                     wikiRepository.fetchPlayerProfile(
                         playerName = rawChallenge.player.fullName,
                         preferredNationality = rawChallenge.player.nationality,
                         includeTransfers = true
                     )
                 }
+                if (wiki == null || wiki.verifiedClubs.isEmpty()) {
+                    val retryWiki = withTimeoutOrNull(7_000L) {
+                        wikiRepository.fetchPlayerProfile(
+                            playerName = rawChallenge.player.fullName,
+                            preferredNationality = rawChallenge.player.nationality,
+                            includeTransfers = true
+                        )
+                    }
+                    if (retryWiki != null) wiki = retryWiki
+                }
                 if (wiki != null && wiki.imageUrls.isNotEmpty()) {
                     PlayerImagePreloader.preload(appContext, wiki.imageUrls)
                 }
 
-                // Prefer live Transfermarkt/Wikipedia senior club history when it parses cleanly (>= 2 stops)
+                // Prefer live Wikipedia/Transfermarkt senior club history (>= 1 verified stop when we have a live profile)
                 val mergedClubs: List<ClubStep> = if (wiki != null && wiki.verifiedClubs.size >= 2) {
                     val countryByClub = rawChallenge.clubs.associateBy(
                         keySelector = { FuzzyPlayerMatcher.normalize(it.clubName) },

@@ -59,9 +59,19 @@ data class TransfermarktTransferHistory(
  */
 class TransfermarktRepository {
 
-    private val client = PitchNetwork.apiClient
+    private val client by lazy {
+        PitchNetwork.apiClient.newBuilder()
+            .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .writeTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
     private val profileCache = ConcurrentHashMap<String, TransfermarktProfile>()
     private val transferCache = ConcurrentHashMap<String, TransfermarktTransferHistory>()
+
+    @Volatile
+    private var circuitOpenUntilMs: Long = 0L
 
     private val rateMutex = Mutex()
     private val requestTimestamps = ArrayDeque<Long>()
@@ -69,12 +79,16 @@ class TransfermarktRepository {
     fun clearCache() {
         profileCache.clear()
         transferCache.clear()
+        circuitOpenUntilMs = 0L
     }
 
     suspend fun fetchPlayerProfile(
         playerName: String,
         preferredNationality: String? = null
     ): TransfermarktProfile? = withContext(Dispatchers.IO) {
+        if (System.currentTimeMillis() < circuitOpenUntilMs) {
+            return@withContext null
+        }
         val cacheKey = FuzzyPlayerMatcher.normalize(playerName)
         if (cacheKey.isBlank()) return@withContext null
 
@@ -109,11 +123,15 @@ class TransfermarktRepository {
             profile
         } catch (e: Exception) {
             Log.w(TAG, "Transfermarkt lookup failed for $playerName: ${e.message}")
+            circuitOpenUntilMs = System.currentTimeMillis() + 120_000L
             null
         }
     }
 
     suspend fun fetchTransferHistory(playerId: String): TransfermarktTransferHistory? = withContext(Dispatchers.IO) {
+        if (System.currentTimeMillis() < circuitOpenUntilMs) {
+            return@withContext null
+        }
         transferCache[playerId]?.let { return@withContext it }
 
         try {
@@ -124,6 +142,7 @@ class TransfermarktRepository {
             parsed
         } catch (e: Exception) {
             Log.w(TAG, "Transfermarkt transfers failed for id=$playerId: ${e.message}")
+            circuitOpenUntilMs = System.currentTimeMillis() + 120_000L
             null
         }
     }
@@ -148,6 +167,7 @@ class TransfermarktRepository {
     }
 
     private suspend fun executeRateLimitedGet(url: String): String? {
+        if (System.currentTimeMillis() < circuitOpenUntilMs) return null
         repeat(2) { attempt ->
             awaitRateSlot()
             val req = Request.Builder()
@@ -155,14 +175,25 @@ class TransfermarktRepository {
                 .header("Accept", "application/json")
                 .get()
                 .build()
-            val (code, body, retryAfterSec) = client.newCall(req).execute().use { resp ->
-                Triple(
-                    resp.code,
-                    if (resp.isSuccessful) resp.body?.string() else null,
-                    resp.header("Retry-After")?.toLongOrNull()
-                )
+            val (code, body, retryAfterSec) = try {
+                client.newCall(req).execute().use { resp ->
+                    Triple(
+                        resp.code,
+                        if (resp.isSuccessful) resp.body?.string() else null,
+                        resp.header("Retry-After")?.toLongOrNull()
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Transfermarkt network error ($url): ${e.message}; opening circuit breaker 2m")
+                circuitOpenUntilMs = System.currentTimeMillis() + 120_000L
+                return null
             }
             if (code in 200..299 && body != null) return body
+            if (code in 500..599) {
+                Log.w(TAG, "Transfermarkt HTTP $code ($url); opening circuit breaker 2m")
+                circuitOpenUntilMs = System.currentTimeMillis() + 120_000L
+                return null
+            }
             if (code == 429 && attempt == 0) {
                 val backoffMs = ((retryAfterSec ?: 2L).coerceIn(1L, 4L) * 1_000L) + 250L
                 Log.w(TAG, "HTTP 429 from Transfermarkt; backing off ${backoffMs}ms")

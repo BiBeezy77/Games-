@@ -230,7 +230,7 @@ fun CareerPathScreen(
                                     )
                                     if (state.challenge.player.isWikiVerified) {
                                         Text(
-                                            text = "WIKI",
+                                            text = "LIVE",
                                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                             color = PitchLime
                                         )

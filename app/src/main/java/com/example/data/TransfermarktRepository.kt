@@ -123,7 +123,7 @@ class TransfermarktRepository {
             profile
         } catch (e: Exception) {
             Log.w(TAG, "Transfermarkt lookup failed for $playerName: ${e.message}")
-            circuitOpenUntilMs = System.currentTimeMillis() + 120_000L
+            circuitOpenUntilMs = System.currentTimeMillis() + 300_000L
             null
         }
     }
@@ -142,7 +142,7 @@ class TransfermarktRepository {
             parsed
         } catch (e: Exception) {
             Log.w(TAG, "Transfermarkt transfers failed for id=$playerId: ${e.message}")
-            circuitOpenUntilMs = System.currentTimeMillis() + 120_000L
+            circuitOpenUntilMs = System.currentTimeMillis() + 300_000L
             null
         }
     }
@@ -184,14 +184,14 @@ class TransfermarktRepository {
                     )
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Transfermarkt network error ($url): ${e.message}; opening circuit breaker 2m")
-                circuitOpenUntilMs = System.currentTimeMillis() + 120_000L
+                Log.w(TAG, "Transfermarkt network error ($url): ${e.message}; opening circuit breaker 5m")
+                circuitOpenUntilMs = System.currentTimeMillis() + 300_000L
                 return null
             }
             if (code in 200..299 && body != null) return body
             if (code in 500..599) {
-                Log.w(TAG, "Transfermarkt HTTP $code ($url); opening circuit breaker 2m")
-                circuitOpenUntilMs = System.currentTimeMillis() + 120_000L
+                Log.w(TAG, "Transfermarkt HTTP $code ($url); opening circuit breaker 5m")
+                circuitOpenUntilMs = System.currentTimeMillis() + 300_000L
                 return null
             }
             if (code == 429 && attempt == 0) {

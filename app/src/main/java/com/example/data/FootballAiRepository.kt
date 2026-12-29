@@ -157,12 +157,13 @@ class FootballAiRepository {
         jsonModel(FAST_MODEL, ThinkingLevel.MINIMAL, careerChallengeSchema, CAREER_GENERATOR_SYSTEM, 8192, 1.15f)
     }
 
-    // Ultra-fast Yes/No referee & VAR judge: gemini-3.5-flash-lite (MINIMAL) PRIMARY for instant answers!
-    private val yesNoFast by lazy {
-        jsonModel(FAST_MODEL, ThinkingLevel.MINIMAL, yesNoSchema, YES_NO_REFEREE_SYSTEM, 512, 0.0f)
+    // Smart Yes/No referee: gemini-4-hydrogen (LOW) PRIMARY for accurate 2025-2026 transfer/loan reasoning,
+    // with automatic failover to gemini-3.5-flash-lite (MINIMAL) on timeout/429/503!
+    private val yesNoPrimary by lazy {
+        jsonModel(PRIMARY_MODEL, ThinkingLevel.LOW, yesNoSchema, YES_NO_REFEREE_SYSTEM, 2048, 0.0f)
     }
-    private val yesNoBackup by lazy {
-        jsonModel(PRIMARY_MODEL, ThinkingLevel.LOW, yesNoSchema, YES_NO_REFEREE_SYSTEM, 1024, 0.0f)
+    private val yesNoFallback by lazy {
+        jsonModel(FAST_MODEL, ThinkingLevel.MINIMAL, yesNoSchema, YES_NO_REFEREE_SYSTEM, 512, 0.0f)
     }
 
     private val judgeFast by lazy {
@@ -246,11 +247,16 @@ class FootballAiRepository {
 
     // --- Public API ---
 
+    fun pickRookieCandidate(excludedNames: Set<String>): String =
+        pickRookiePlayerFromPool(excludedNames)
+
     suspend fun pickMysteryPlayer(
         difficulty: Difficulty,
-        excludedNames: Set<String>
+        excludedNames: Set<String>,
+        preselectedName: String? = null,
+        liveFactCard: String = ""
     ): MysteryPlayer {
-        val forcedRookie = if (difficulty == Difficulty.ROOKIE) {
+        val forcedRookie = preselectedName ?: if (difficulty == Difficulty.ROOKIE) {
             pickRookiePlayerFromPool(excludedNames)
         } else null
 
@@ -263,7 +269,12 @@ class FootballAiRepository {
             buildString {
                 appendLine("Current date: ${currentDateLabel()}.")
                 appendLine("Return the exact player profile JSON for THIS football player: $forcedRookie.")
-                appendLine("Set fullName to \"$forcedRookie\" (standard English Wikipedia title), include common aliases/nicknames, nationality, position, current or notable club, era, and a short fun fact that does NOT rely on outdated club rumors.")
+                if (liveFactCard.isNotBlank()) {
+                    appendLine("=== AUTHORITATIVE LIVE 2025-2026 DATA (OBEY STRICTLY) ===")
+                    appendLine(liveFactCard.take(4500))
+                    appendLine("=== END LIVE DATA ===")
+                }
+                appendLine("Set fullName to \"$forcedRookie\" (standard English Wikipedia title), include common aliases/nicknames, nationality, position, current or notable club (strictly from the live data above if provided), era, and a short accurate fun fact.")
             }
         } else {
             buildString {
@@ -294,8 +305,9 @@ class FootballAiRepository {
     }
 
     /**
-     * Ultra-fast binary YES/NO referee powered by gemini-3.5-flash-lite (MINIMAL thinking)
-     * grounded directly in the player's live Wikipedia fact card fetched for the round.
+     * Accurate binary YES/NO referee powered by gemini-4-hydrogen (LOW thinking)
+     * with automatic failover to gemini-3.5-flash-lite (MINIMAL thinking),
+     * grounded directly in the player's full live multi-source fact card.
      */
     suspend fun answerYesNo(
         player: MysteryPlayer,
@@ -304,13 +316,14 @@ class FootballAiRepository {
         val prompt = buildString {
             appendLine("TODAY: ${currentDateLabel()}")
             if (player.wikiFactCard.isNotBlank()) {
-                appendLine("=== AUTHORITATIVE LIVE DATA (ALWAYS OBEY THIS OVER YOUR MEMORY) ===")
-                appendLine(player.wikiFactCard.take(2600))
+                appendLine("=== AUTHORITATIVE LIVE DATA (ALWAYS OBEY THIS OVER YOUR TRAINING MEMORY) ===")
+                appendLine(player.wikiFactCard.take(5200))
                 appendLine("=== END LIVE DATA ===")
             } else {
                 appendLine("SECRET PLAYER: ${player.fullName} | ${player.nationality} | ${player.position} | Current/Notable Club: ${player.currentOrNotableClub} | Status: ${player.era}")
             }
             appendLine("CRITICAL RULES:")
+            appendLine("- Pay special attention to 'RECENT 2025-2026 SPELLS', 'CURRENT PLAYING CLUB RIGHT NOW', 'PARENT CLUB', and 'LIVE BIO SUMMARY'. Your internal training memory may be outdated for 2025-2026 transfers.")
             appendLine("- For 'Does he currently play for X?' or 'Is he at X?', answer YES only if X matches 'CURRENT PLAYING CLUB RIGHT NOW'. If he is RETIRED, a FREE AGENT, or X is in 'FORMER CLUBS' or 'NON-PLAYING / COACHING ROLE', answer NO.")
             appendLine("- If he is currently ON LOAN from a parent club, his current playing club is the club he is loaned TO (not the parent club he is away from). If asked 'Does he belong to / is he contracted to PARENT CLUB?', answer YES.")
             appendLine("- Coaching, managing, or directing a club does NOT count as playing for it.")
@@ -321,7 +334,7 @@ class FootballAiRepository {
             append("Reply strictly YES or NO.")
         }
 
-        val rawJson = fastUnaryJsonWithFallback(yesNoFast, yesNoBackup, prompt)
+        val rawJson = streamJsonWithFallback(yesNoPrimary, yesNoFallback, prompt, primaryTimeout = 14_000L, fallbackTimeout = 14_000L)
         if (rawJson.isBlank()) throw IllegalStateException("Referee returned an empty response.")
         val json = JSONObject(rawJson)
         val rawAnswer = json.optString("answer", "NO").trim().uppercase()
@@ -330,9 +343,11 @@ class FootballAiRepository {
 
     suspend fun generateCareerChallenge(
         difficulty: Difficulty,
-        excludedNames: Set<String>
+        excludedNames: Set<String>,
+        preselectedName: String? = null,
+        liveFactCard: String = ""
     ): CareerChallenge {
-        val forcedRookie = if (difficulty == Difficulty.ROOKIE) {
+        val forcedRookie = preselectedName ?: if (difficulty == Difficulty.ROOKIE) {
             pickRookiePlayerFromPool(excludedNames)
         } else null
 
@@ -345,8 +360,13 @@ class FootballAiRepository {
             buildString {
                 appendLine("Current date: ${currentDateLabel()}.")
                 appendLine("Generate the accurate up-to-date senior club career path JSON for THIS football player: $forcedRookie.")
-                appendLine("Set fullName to \"$forcedRookie\". Include latest transfers up to ${currentDateLabel()}. List 4 to 8 chronological senior clubs, oldest to newest.")
-                appendLine("Do NOT reveal the player's name in trophyHint or funFact.")
+                if (liveFactCard.isNotBlank()) {
+                    appendLine("=== AUTHORITATIVE LIVE 2025-2026 DATA (OBEY STRICTLY) ===")
+                    appendLine(liveFactCard.take(4500))
+                    appendLine("=== END LIVE DATA ===")
+                }
+                appendLine("Set fullName to \"$forcedRookie\". Include latest transfers up to ${currentDateLabel()} matching the live data above. List chronological senior clubs, oldest to newest, with countries.")
+                appendLine("Do NOT reveal the player's name or contradict the live 2025-2026 club status in trophyHint or funFact.")
             }
         } else {
             buildString {

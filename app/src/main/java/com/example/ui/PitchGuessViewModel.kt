@@ -143,15 +143,34 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
         )
         viewModelScope.launch {
             try {
-                val basePlayer = aiRepository.pickMysteryPlayer(diff, recentPlayers)
+                // For ROOKIE, pick the exact player in Kotlin and fetch live 2025-2026 data FIRST
+                // so Gemini's metadata/funFact are grounded in live sources right from the start!
+                val preselectedRookie = if (diff == Difficulty.ROOKIE) {
+                    aiRepository.pickRookieCandidate(recentPlayers)
+                } else null
+
+                var wiki = if (preselectedRookie != null) {
+                    withTimeoutOrNull(9_000L) {
+                        wikiRepository.fetchPlayerProfile(playerName = preselectedRookie)
+                    }
+                } else null
+
+                val basePlayer = aiRepository.pickMysteryPlayer(
+                    difficulty = diff,
+                    excludedNames = recentPlayers,
+                    preselectedName = preselectedRookie,
+                    liveFactCard = wiki?.infoboxFactCard.orEmpty()
+                )
                 rememberPlayer(basePlayer.fullName)
 
-                // Await live Wikipedia + ESPN + Transfermarkt + TheSportsDB profile (with 1 fast retry)
-                var wiki = withTimeoutOrNull(9_000L) {
-                    wikiRepository.fetchPlayerProfile(
-                        playerName = basePlayer.fullName,
-                        preferredNationality = basePlayer.nationality
-                    )
+                // For PRO/LEGEND (or if ROOKIE pre-fetch missed), fetch live multi-source profile now
+                if (wiki == null) {
+                    wiki = withTimeoutOrNull(9_000L) {
+                        wikiRepository.fetchPlayerProfile(
+                            playerName = basePlayer.fullName,
+                            preferredNationality = basePlayer.nationality
+                        )
+                    }
                 }
                 if (wiki == null) {
                     wiki = withTimeoutOrNull(6_000L) {
@@ -462,18 +481,41 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
         )
         viewModelScope.launch {
             try {
-                val rawChallenge = aiRepository.generateCareerChallenge(diff, recentPlayers)
+                // For ROOKIE, pick the exact player in Kotlin and fetch live 2025-2026 profile FIRST
+                // so Gemini's trophyHint, funFact, and club countries obey live data!
+                val preselectedRookie = if (diff == Difficulty.ROOKIE) {
+                    aiRepository.pickRookieCandidate(recentPlayers)
+                } else null
+
+                var wiki = if (preselectedRookie != null) {
+                    withTimeoutOrNull(11_000L) {
+                        wikiRepository.fetchPlayerProfile(
+                            playerName = preselectedRookie,
+                            includeTransfers = true
+                        )
+                    }
+                } else null
+
+                val rawChallenge = aiRepository.generateCareerChallenge(
+                    difficulty = diff,
+                    excludedNames = recentPlayers,
+                    preselectedName = preselectedRookie,
+                    liveFactCard = wiki?.infoboxFactCard.orEmpty()
+                )
                 rememberPlayer(rawChallenge.player.fullName)
 
-                // Fetch live Wikipedia + ESPN + Transfermarkt (+ transfers) + TheSportsDB profile (with 1 fast retry)
-                var wiki = withTimeoutOrNull(11_000L) {
-                    wikiRepository.fetchPlayerProfile(
-                        playerName = rawChallenge.player.fullName,
-                        preferredNationality = rawChallenge.player.nationality,
-                        includeTransfers = true
-                    )
+                // For PRO/LEGEND (or if ROOKIE pre-fetch missed), fetch live multi-source profile now
+                if (wiki == null || wiki.verifiedClubs.size < 2) {
+                    val fetched = withTimeoutOrNull(11_000L) {
+                        wikiRepository.fetchPlayerProfile(
+                            playerName = rawChallenge.player.fullName,
+                            preferredNationality = rawChallenge.player.nationality,
+                            includeTransfers = true
+                        )
+                    }
+                    if (fetched != null) wiki = fetched
                 }
-                if (wiki == null || wiki.verifiedClubs.isEmpty()) {
+                if (wiki == null || wiki.verifiedClubs.size < 2) {
                     val retryWiki = withTimeoutOrNull(7_000L) {
                         wikiRepository.fetchPlayerProfile(
                             playerName = rawChallenge.player.fullName,
@@ -487,38 +529,29 @@ class PitchGuessViewModel(application: Application) : AndroidViewModel(applicati
                     PlayerImagePreloader.preload(appContext, wiki.imageUrls)
                 }
 
-                // Prefer live Wikipedia/Transfermarkt senior club history (>= 1 verified stop when we have a live profile)
-                val mergedClubs: List<ClubStep> = if (wiki != null && wiki.verifiedClubs.size >= 2) {
-                    val countryByClub = rawChallenge.clubs.associateBy(
-                        keySelector = { FuzzyPlayerMatcher.normalize(it.clubName) },
-                        valueTransform = { it.country }
-                    )
-                    wiki.verifiedClubs.mapIndexed { idx, step ->
-                        val matchedCountry = countryByClub[FuzzyPlayerMatcher.normalize(step.clubName)]
-                            ?: countryByClub.entries.firstOrNull {
-                                FuzzyPlayerMatcher.normalize(step.clubName).contains(it.key) ||
-                                    it.key.contains(FuzzyPlayerMatcher.normalize(step.clubName))
-                            }?.value.orEmpty()
-                        step.copy(order = idx + 1, country = step.country.ifBlank { matchedCountry })
+                // STRICT: Never serve stale/unverified AI club histories in Career Path!
+                val verifiedLiveClubs = wiki?.verifiedClubs.orEmpty()
+                if (verifiedLiveClubs.size < 2) {
+                    _careerState.update {
+                        it.copy(
+                            isInitializing = false,
+                            errorMessage = "Could not verify live 2025–2026 career history for ${rawChallenge.player.fullName}. Tap Retry for a verified player."
+                        )
                     }
-                } else {
-                    val liveCurrent = wiki?.currentClub?.takeIf { wiki.isRetired == false }
-                    if (!liveCurrent.isNullOrBlank()) {
-                        val normCurrent = FuzzyPlayerMatcher.normalize(liveCurrent)
-                        val alreadyLast = rawChallenge.clubs.lastOrNull()?.let {
-                            FuzzyPlayerMatcher.normalize(it.clubName).contains(normCurrent) ||
-                                normCurrent.contains(FuzzyPlayerMatcher.normalize(it.clubName))
-                        } == true
-                        if (!alreadyLast) {
-                            rawChallenge.clubs + ClubStep(
-                                order = rawChallenge.clubs.size + 1,
-                                clubName = liveCurrent,
-                                years = "Current",
-                                country = "",
-                                isLoan = false
-                            )
-                        } else rawChallenge.clubs
-                    } else rawChallenge.clubs
+                    return@launch
+                }
+
+                val countryByClub = rawChallenge.clubs.associateBy(
+                    keySelector = { FuzzyPlayerMatcher.normalize(it.clubName) },
+                    valueTransform = { it.country }
+                )
+                val mergedClubs: List<ClubStep> = verifiedLiveClubs.mapIndexed { idx, step ->
+                    val matchedCountry = countryByClub[FuzzyPlayerMatcher.normalize(step.clubName)]
+                        ?: countryByClub.entries.firstOrNull {
+                            FuzzyPlayerMatcher.normalize(step.clubName).contains(it.key) ||
+                                it.key.contains(FuzzyPlayerMatcher.normalize(step.clubName))
+                        }?.value.orEmpty()
+                    step.copy(order = idx + 1, country = step.country.ifBlank { matchedCountry })
                 }
 
                 val verifiedPlayer = rawChallenge.player.copy(

@@ -39,8 +39,9 @@ class WikipediaRepository(
     private val espnRepo: EspnSportsRepository = EspnSportsRepository()
 ) {
 
+    private data class CachedProfile(val profile: WikiPlayerProfile, val fetchedAtMs: Long)
     private val client = PitchNetwork.apiClient
-    private val profileCache = ConcurrentHashMap<String, WikiPlayerProfile>()
+    private val profileCache = ConcurrentHashMap<String, CachedProfile>()
 
     fun clearCache() {
         profileCache.clear()
@@ -56,13 +57,14 @@ class WikipediaRepository(
         withContext(Dispatchers.IO) {
             val baseKey = FuzzyPlayerMatcher.normalize(playerName)
             val cacheKey = if (includeTransfers) "$baseKey|tr" else baseKey
-            profileCache[cacheKey]?.let { cached ->
-                Log.d(TAG, "Cache hit (0ms) for ${cached.pageTitle} (transfers=$includeTransfers)")
-                return@withContext cached
+            val nowMs = System.currentTimeMillis()
+            profileCache[cacheKey]?.takeIf { nowMs - it.fetchedAtMs < CACHE_TTL_MS }?.let { cached ->
+                Log.d(TAG, "Cache hit (0ms) for ${cached.profile.pageTitle} (transfers=$includeTransfers)")
+                return@withContext cached.profile
             }
             if (!includeTransfers) {
-                profileCache["$baseKey|tr"]?.let { cached ->
-                    return@withContext cached
+                profileCache["$baseKey|tr"]?.takeIf { nowMs - it.fetchedAtMs < CACHE_TTL_MS }?.let { cached ->
+                    return@withContext cached.profile
                 }
             }
 
@@ -195,6 +197,15 @@ class WikipediaRepository(
                         (wikiDate.isBlank() || tmDate > wikiDate)
 
                     val isDeceased = tmProfile?.isDeceased == true || !parsed?.deathDate.isNullOrBlank()
+                    val currentYear = Calendar.getInstance().get(Calendar.YEAR)
+                    val computedLiveAge = parsed?.ageYears ?: tmProfile?.age ?: sportsDb?.birthDate?.let(::parseIsoAge)
+                    val lastSpellYear = parsed?.clubs?.mapNotNull { extractLatestYear(it.years) }?.maxOrNull()
+                    val playedRecentlyWithoutRetirementText = !wikiBioSaysRetired &&
+                        parsed?.managerClubs.isNullOrEmpty() &&
+                        !wikiCurrentIsNonPlayingRole &&
+                        lastSpellYear != null &&
+                        lastSpellYear >= currentYear - 1 &&
+                        (computedLiveAge == null || computedLiveAge < 36)
 
                     val isRetired: Boolean = when {
                         isDeceased -> true
@@ -211,6 +222,8 @@ class WikipediaRepository(
                         // ESPN explicitly retired/inactive when Wiki has no ongoing club
                         espn?.isRetired == true -> true
                         sdbStatusLower.contains("retired") || sdbStatusLower.contains("deceased") -> true
+                        // Active-aged player who played in 2025/2026 with no retirement text (e.g. Raheem Sterling) is unattached/free agent, NOT retired!
+                        playedRecentlyWithoutRetirementText -> false
                         // All senior club spells have closed end years & no active club & not free agent
                         !parsed?.clubs.isNullOrEmpty() && parsed?.hasOngoingPlayingSpell != true -> true
                         espn != null && !espn.isActive -> true
@@ -222,6 +235,7 @@ class WikipediaRepository(
                         wikiBioSaysFreeAgent && !preferTmOverWiki -> true
                         tmProfile?.isFreeAgent == true && (preferTmOverWiki || wikiPlayingClubClean.isNullOrBlank()) -> true
                         wikiPlayingClubClean.isNullOrBlank() && parsed?.currentClubRaw.isNullOrBlank() && sdbIsFreeAgent -> true
+                        wikiPlayingClubClean.isNullOrBlank() && playedRecentlyWithoutRetirementText -> true
                         else -> false
                     }
 
@@ -250,12 +264,18 @@ class WikipediaRepository(
                     } else null
 
                     // Verify senior club list: merge Wikipedia's complete senior infobox (including reserve/loans)
-                    // with Transfermarkt transfers when fresher and richer
-                    val verifiedClubs: List<ClubStep> = when {
+                    // with Transfermarkt transfers when fresher and richer, formatting open spells as "YYYY–Present"
+                    val rawVerifiedClubs: List<ClubStep> = when {
                         preferTmOverWiki && tmTransfers != null && tmTransfers.seniorClubs.size >= 2 -> tmTransfers.seniorClubs
                         !parsed?.clubs.isNullOrEmpty() -> parsed!!.clubs
                         tmTransfers != null && tmTransfers.seniorClubs.isNotEmpty() -> tmTransfers.seniorClubs
                         else -> emptyList()
+                    }
+                    val verifiedClubs: List<ClubStep> = rawVerifiedClubs.mapIndexed { idx, step ->
+                        val displayYears = if (step.years.endsWith("–") || step.years.endsWith("-")) {
+                            "${step.years.dropLast(1)}–Present"
+                        } else step.years
+                        step.copy(order = idx + 1, years = displayYears)
                     }
 
                     val lastClubBeforeRetiring: String? = when {
@@ -387,6 +407,17 @@ class WikipediaRepository(
                         val deathDate = tmProfile?.dateOfDeath ?: parsed?.deathDate
                         if (!deathDate.isNullOrBlank()) appendLine("DIED: $deathDate")
                         if (!liveHeight.isNullOrBlank()) appendLine("HEIGHT: $liveHeight")
+                        val recentSpells = verifiedClubs.filter {
+                            it.years.contains("2025") || it.years.contains("2026") || it.years.contains("Present", ignoreCase = true)
+                        }
+                        if (recentSpells.isNotEmpty()) {
+                            append("RECENT 2025-2026 SPELLS: ")
+                            appendLine(
+                                recentSpells.joinToString(" -> ") {
+                                    "${it.clubName} (${it.years}${if (it.isLoan) ", loan" else ""})"
+                                }
+                            )
+                        }
                         if (formerClubs.isNotEmpty()) {
                             append("FORMER CLUBS / PAST SPELLS (no longer current playing club): ")
                             appendLine(
@@ -400,7 +431,7 @@ class WikipediaRepository(
                         }
                         if (fullExtract.isNotBlank()) {
                             append("LIVE BIO SUMMARY: ")
-                            append(fullExtract.take(850))
+                            append(fullExtract.take(1600))
                         }
                     }.trim()
 
@@ -436,10 +467,11 @@ class WikipediaRepository(
                         lastClub = lastClubBeforeRetiring
                     )
 
-                    profileCache[cacheKey] = profile
+                    val entry = CachedProfile(profile, System.currentTimeMillis())
+                    profileCache[cacheKey] = entry
                     val canonicalKey = FuzzyPlayerMatcher.normalize(displayCanonicalName)
                     if (canonicalKey.isNotBlank()) {
-                        profileCache[if (includeTransfers) "$canonicalKey|tr" else canonicalKey] = profile
+                        profileCache[if (includeTransfers) "$canonicalKey|tr" else canonicalKey] = entry
                     }
                     profile
                 }
@@ -490,8 +522,13 @@ class WikipediaRepository(
 
     private fun isOngoingYears(years: String): Boolean {
         val trimmed = years.trim()
-        return trimmed.endsWith("–") || trimmed.endsWith("-") || trimmed.equals("Present", ignoreCase = true)
+        return trimmed.endsWith("–") ||
+            trimmed.endsWith("-") ||
+            trimmed.endsWith("Present", ignoreCase = true)
     }
+
+    private fun extractLatestYear(years: String): Int? =
+        Regex("(19|20)\\d{2}").findAll(years).mapNotNull { it.value.toIntOrNull() }.maxOrNull()
 
     private fun clubsRoughlyMatch(a: String, b: String): Boolean {
         val na = FuzzyPlayerMatcher.normalize(a)
@@ -939,6 +976,8 @@ class WikipediaRepository(
     }
 
     private companion object {
+        const val CACHE_TTL_MS = 10L * 60L * 1_000L
+
         /** Explicit Wikipedia page overrides for globally famous names that hit disambiguation pages. */
         val WIKI_TITLE_OVERRIDES = mapOf(
             "xavi" to "Xavi (footballer, born 1980)",
